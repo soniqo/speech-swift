@@ -131,6 +131,28 @@ final class E2EKokoroTests: XCTestCase {
         XCTAssertEqual(Double(offset), Double(joined.count), accuracy: Double(joined.count) * 0.05)
     }
 
+    func testSlowLongTextRendersInPlannedChunks() async throws {
+        let m = try await model()
+        let text = "The small red boat crossed the harbor before sunrise. The air was still, and the water looked like glass. "
+            + "When the boat came back, the market was open and the streets were already full. We bought apples, fresh bread, "
+            + "and a handful of bright yellow flowers. Later that afternoon we walked up the hill and watched the sun disappear."
+        let speed: Float = 0.8
+        let planned = KokoroTTSModel.chunkPlan(text, countTokens: {
+            m.phonemizer.tokenize($0, maxLength: .max).count
+        }, speed: speed)
+        var sampleCounts: [Int] = []
+        var finalFlags: [Bool] = []
+        try m.synthesizeChunks(text: text, voice: "af_heart", language: "en", speed: speed) { samples, isFinal in
+            sampleCounts.append(samples.count)
+            finalFlags.append(isFinal)
+        }
+        XCTAssertGreaterThan(planned.count, 1)
+        XCTAssertEqual(sampleCounts.count, planned.count)
+        XCTAssertTrue(sampleCounts.allSatisfy { $0 > 0 })
+        XCTAssertEqual(finalFlags.filter { $0 }.count, 1)
+        XCTAssertEqual(finalFlags.last, true)
+    }
+
     func testSynthesizeShortText() async throws {
         let m = try await model()
         let audio = try m.synthesize(text: "Hi", voice: "af_heart")

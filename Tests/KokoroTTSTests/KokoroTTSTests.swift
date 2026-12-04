@@ -26,6 +26,18 @@ final class KokoroTTSTests: XCTestCase {
         XCTAssertEqual(decoded.styleDim, config.styleDim)
     }
 
+    func testModelKeepsHistoricalBoundariesForVeryShortStandalonePrompt() {
+        let ids = [0, 56, 156, 31, 4, 0]
+        XCTAssertEqual(KokoroTTSModel.modelTokenIds(ids, standalone: true), [1, 56, 156, 31, 4, 2])
+        XCTAssertEqual(KokoroTTSModel.modelTokenIds(ids, standalone: false), ids)
+    }
+
+    func testModelKeepsReferenceBoundariesOutsideVeryShortStandalonePrompt() {
+        for ids in [[0, 0], [0, 52, 156, 86, 61, 4, 0]] {
+            XCTAssertEqual(KokoroTTSModel.modelTokenIds(ids, standalone: true), ids)
+        }
+    }
+
     // MARK: - Phonemizer Tests
 
     func testPhonemizerTokenize() {
