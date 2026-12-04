@@ -65,6 +65,9 @@ jobs:
             [ -d "$BUNDLE" ] && cp .build/debug/mlx.metallib "$BUNDLE/" 2>/dev/null || true
           done
 
+      - name: Run Kokoro tokenizer regression tests
+        run: swift test --skip-build --filter KokoroPhonemeTokenizationTests
+
       - name: Run unit tests (skip E2E — those require model downloads)
         run: >
           swift test --skip-build
