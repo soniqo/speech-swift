@@ -209,17 +209,19 @@ extension HuggingFaceDownloader {
         to selection: [RepoFile],
         indexData: Data
     ) -> [RepoFile] {
-        guard let json = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
-              let weightMap = json["weight_map"] as? [String: String]
-        else { return selection }
-
-        let shards = Set(weightMap.values)
-        guard !shards.isEmpty else { return selection }
+        guard let shards = shardNames(in: indexData), !shards.isEmpty else { return selection }
 
         return selection.filter { file in
             guard file.path.hasSuffix(".safetensors") else { return true }
             return shards.contains(file.path)
         }
+    }
+
+    static func shardNames(in indexData: Data) -> Set<String>? {
+        guard let json = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+              let weightMap = json["weight_map"] as? [String: String]
+        else { return nil }
+        return Set(weightMap.values)
     }
 
     static let consolidatedWeightsName = "model.safetensors"
@@ -312,17 +314,20 @@ extension HuggingFaceDownloader {
         manifest: RepoManifest
     ) async -> Data? {
         guard manifest.file(at: safetensorsIndexName) != nil else { return nil }
-        guard let url = try? resolveURL(modelId: modelId, file: safetensorsIndexName) else {
-            return nil
-        }
-        let request = makeHubRequest(url: url, timeout: 30)
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode)
-        else {
+        do {
+            return try await fetchShardIndex(modelId: modelId, relativePath: safetensorsIndexName)
+        } catch {
             AudioLog.download.debug("Could not fetch shard index for \(modelId)")
             return nil
         }
+    }
+
+    static func fetchShardIndex(modelId: String, relativePath: String) async throws -> Data {
+        let url = try resolveURL(modelId: modelId, file: relativePath)
+        let request = makeHubRequest(url: url, timeout: 30)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+        else { throw DownloadError.failedToDownload("\(modelId)/\(relativePath)") }
         return data
     }
 

@@ -29,7 +29,10 @@ public enum WeightLoader {
         into audioEncoder: Qwen3AudioEncoder,
         from directory: URL
     ) throws {
-        let files = try safetensorFiles(in: directory)
+        try loadWeights(into: audioEncoder, from: safetensorFiles(in: directory))
+    }
+
+    static func loadWeights(into audioEncoder: Qwen3AudioEncoder, from files: [URL]) throws {
         print("Found \(files.count) safetensor files")
 
         var appliedTotal = 0
@@ -55,7 +58,10 @@ public enum WeightLoader {
         into textModel: QuantizedTextModel,
         from directory: URL
     ) throws {
-        let files = try safetensorFiles(in: directory)
+        try loadTextDecoderWeights(into: textModel, from: safetensorFiles(in: directory))
+    }
+
+    static func loadTextDecoderWeights(into textModel: QuantizedTextModel, from files: [URL]) throws {
         var appliedTotal = 0
         for file in files {
             let raw = try loadSafetensors(url: file)
@@ -131,7 +137,7 @@ public enum WeightLoader {
 
     // MARK: - Shard discovery + prefix filter helpers
 
-    private static func safetensorFiles(in directory: URL) throws -> [URL] {
+    static func safetensorFiles(in directory: URL) throws -> [URL] {
         let fileManager = FileManager.default
         let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         let files = contents.filter { $0.pathExtension == "safetensors" }

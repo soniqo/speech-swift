@@ -124,6 +124,11 @@ public class Qwen3ASRModel {
     /// 1.7B 8-bit MLX bundle — higher-capacity sibling of the default.
     public static let largeModelId = "aufklarer/Qwen3-ASR-1.7B-MLX-8bit"
 
+    /// Oruk Fourier 2B (CC BY-NC 4.0) English-specialized Qwen3-ASR 1.7B post-training.
+    /// MLX 8-bit weights live under `orukFourier2BSubfolder` inside the canonical HF repo.
+    public static let orukFourier2BModelId = "oruk/oruk-fourier-2b"
+    public static let orukFourier2BSubfolder = "mlx/8bit"
+
     /// CoreML-packaged variant for Neural Engine deployment.
     public static let coreMLModelId = "aufklarer/Qwen3-ASR-CoreML"
 
@@ -1230,7 +1235,8 @@ public enum ASRModelSize {
 
     /// Detect model size from a HuggingFace model ID
     public static func detect(from modelId: String) -> ASRModelSize {
-        if modelId.contains("1.7B") || modelId.contains("1.7b") {
+        let lower = modelId.lowercased()
+        if lower.contains("1.7b") || lower.contains("fourier-2b") {
             return .large
         }
         return .small
@@ -1331,7 +1337,7 @@ internal enum Qwen3ASRMemory {
 // MARK: - Model Loading
 
 public extension Qwen3ASRModel {
-    /// Load model from HuggingFace hub with automatic weight downloading
+    /// Load model from HuggingFace hub with automatic weight downloading.
     static func fromPretrained(
         modelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
         cacheDir: URL? = nil,
@@ -1339,17 +1345,33 @@ public extension Qwen3ASRModel {
         downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> Qwen3ASRModel {
+        try await fromPretrained(
+            modelId: modelId, subfolder: nil, cacheDir: cacheDir, offlineMode: offlineMode,
+            downloadOptions: downloadOptions, progressHandler: progressHandler)
+    }
+
+    /// Load an MLX bundle from a Hugging Face repository subfolder.
+    ///
+    /// `cacheDir` is the repository cache root. The selected folder supplies
+    /// the configuration, weights, and tokenizer. The root `config.json` is
+    /// fetched when available for Hub attribution and is optional offline.
+    static func fromPretrained(
+        modelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
+        subfolder: String?,
+        cacheDir: URL? = nil,
+        offlineMode: Bool = false,
+        downloadOptions: DownloadOptions = .init(),
+        progressHandler: ((Double, String) -> Void)? = nil
+    ) async throws -> Qwen3ASRModel {
         progressHandler?(0.0, "Downloading model...")
 
-        // Auto-detect model size and quantization bits from model ID
-        let modelSize = ASRModelSize.detect(from: modelId)
-        let detectedBits = ASRModelSize.detectBits(from: modelId)
+        let estimatedSize = ASRModelSize.detect(from: modelId)
 
         // Bug 4b: soft RAM warning for the 1.7B variant. Emit BEFORE the
         // download so users see it on the first byte, not after a 1.7 GB
         // transfer. Routed to stderr to keep stdout clean for NDJSON-IPC
         // consumers (speech-studio sidecar).
-        if modelSize == .large {
+        if estimatedSize == .large {
             let physical = ProcessInfo.processInfo.physicalMemory
             if Qwen3ASRMemory.shouldWarnForLarge(physicalMemoryBytes: physical) {
                 Qwen3ASRMemory.emitLargeRAMWarning(physicalMemoryBytes: physical)
@@ -1363,18 +1385,45 @@ public extension Qwen3ASRModel {
         // Get cache directory
         let cacheDir = try cacheDir ?? HuggingFaceDownloader.getCacheDirectory(for: modelId)
 
+        let modelDir: URL
+        let modelSize: ASRModelSize
+        let bits: Int
+        let bundleWeights: [URL]?
+        let handleDownloadProgress: (Double) -> Void = { progress in
+            progressHandler?(progress * 0.8, "Downloading weights...")
+        }
+
         // Download weights and tokenizer files (skips files that already exist on disk)
         // Download is the slowest part — give it 0-80% of progress
-        try await HuggingFaceDownloader.downloadWeights(
-            modelId: modelId,
-            to: cacheDir,
-            additionalFiles: ["vocab.json", "merges.txt", "tokenizer_config.json"],
-            offlineMode: offlineMode,
-            downloadOptions: downloadOptions,
-            progressHandler: { progress in
-                progressHandler?(progress * 0.8, "Downloading weights...")
-            }
-        )
+        if let subfolder {
+            modelDir = try HuggingFaceDownloader.validatedLocalPath(directory: cacheDir, relativePath: subfolder)
+            bundleWeights = try await HuggingFaceDownloader.downloadWeights(
+                modelId: modelId,
+                to: cacheDir,
+                subfolder: subfolder,
+                requiredFiles: ["config.json", "vocab.json"],
+                additionalFiles: ["merges.txt", "tokenizer_config.json"],
+                offlineMode: offlineMode,
+                downloadOptions: downloadOptions,
+                progressHandler: handleDownloadProgress
+            )
+            let config = try MLXBundleConfiguration(contentsOf: modelDir.appendingPathComponent("config.json"))
+            modelSize = config.size
+            bits = config.bits
+        } else {
+            modelDir = cacheDir
+            modelSize = estimatedSize
+            bits = ASRModelSize.detectBits(from: modelId)
+            bundleWeights = nil
+            try await HuggingFaceDownloader.downloadWeights(
+                modelId: modelId,
+                to: cacheDir,
+                additionalFiles: ["vocab.json", "merges.txt", "tokenizer_config.json"],
+                offlineMode: offlineMode,
+                downloadOptions: downloadOptions,
+                progressHandler: handleDownloadProgress
+            )
+        }
 
         progressHandler?(0.80, "Loading tokenizer...")
 
@@ -1382,12 +1431,12 @@ public extension Qwen3ASRModel {
         let model = withThrowawayRandomState {
             Qwen3ASRModel(
                 audioConfig: modelSize.audioConfig,
-                textConfig: modelSize.textConfig(bits: detectedBits)
+                textConfig: modelSize.textConfig(bits: bits)
             )
         }
 
         // Load tokenizer from vocab.json
-        let vocabPath = cacheDir.appendingPathComponent("vocab.json")
+        let vocabPath = modelDir.appendingPathComponent("vocab.json")
         if FileManager.default.fileExists(atPath: vocabPath.path) {
             let tokenizer = Qwen3Tokenizer()
             try tokenizer.load(from: vocabPath)
@@ -1397,14 +1446,15 @@ public extension Qwen3ASRModel {
         progressHandler?(0.85, "Loading audio encoder weights...")
 
         // Load audio encoder weights
-        try WeightLoader.loadWeights(into: model.audioEncoder, from: cacheDir)
+        let weightFiles = try bundleWeights ?? WeightLoader.safetensorFiles(in: modelDir)
+        try WeightLoader.loadWeights(into: model.audioEncoder, from: weightFiles)
 
         progressHandler?(0.92, "Loading text decoder weights...")
 
         // Initialize and load text decoder
         model.initializeTextDecoder()
         if let textDecoder = model.textDecoder {
-            try WeightLoader.loadTextDecoderWeights(into: textDecoder, from: cacheDir)
+            try WeightLoader.loadTextDecoderWeights(into: textDecoder, from: weightFiles)
         }
 
         MetalBudget.pinMemory()
