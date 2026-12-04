@@ -7,6 +7,30 @@ Audio (16kHz) → [Preprocessing] → [Audio Encoding] → [Text Generation] →
                  ~5% time          ~20% time           ~75% time
 ```
 
+## Loading an MLX bundle from a subfolder
+
+Pass the repository-relative `subfolder` when an MLX export shares a Hugging
+Face repository with other formats. Oruk Fourier 2B specializes in English and
+the weights are licensed CC BY-NC 4.0. [Model card](https://huggingface.co/oruk/oruk-fourier-2b)
+
+```swift
+import Qwen3ASR
+
+let model = try await Qwen3ASRModel.fromPretrained(
+    modelId: "oruk/oruk-fourier-2b",
+    subfolder: "mlx/8bit"
+)
+```
+
+A custom `cacheDir` points to the repository cache root. The selected folder
+supplies `config.json`, `vocab.json`, and the safetensors weights. Include the
+index and each shard when using a sharded export. `merges.txt` and
+`tokenizer_config.json` are used when present. The selected config must describe
+the supported 0.6B or 1.7B Qwen3-ASR architecture with 4-, 5-, or 8-bit affine
+quantization and a group size of 64. `offlineMode: true` loads a complete bundle
+from this layout. The repository-root config is fetched when available for Hub
+attribution and is optional for cached loading.
+
 ## Stage 1: Preprocessing (AudioPreprocessing.swift)
 
 Converts raw audio to a mel spectrogram `[128, T]` using Accelerate framework.

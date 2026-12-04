@@ -134,6 +134,8 @@ Three-tier pipeline, all Apache-2.0 licensed (no GPL dependencies):
 2. **Suffix stemming** — Morphological decomposition for known suffixes
 3. **BART G2P** — Neural grapheme-to-phoneme fallback using a separate CoreML encoder-decoder model for OOV words
 
+The tokenizer accepts canonically equivalent spellings of vocabulary symbols such as `ç`. A vowel and its combining nasal tilde (`ɔ̃`) are emitted as separate tokens when both symbols are in the vocabulary. The Hindi fallback maps the transliterated chandrabindu to the same nasal tilde.
+
 ### Custom pronunciations
 
 Proper nouns outside the shipped dictionaries reach the BART G2P fallback, which guesses from *English* spelling rules and mangles non-Anglo names. `addPronunciations` injects `word -> IPA` entries ahead of tier 1:

@@ -218,13 +218,21 @@ public final class KokoroPhonemizer {
 
         var ids = [bosId]
 
-        // Tokenize IPA string character by character
-        for char in phonemes {
-            let s = String(char)
-            if let id = vocab[s] {
+        for character in phonemes {
+            let symbol = String(character)
+            // String lookup also recognizes canonically equivalent IPA symbols.
+            if let id = vocab[symbol] {
                 ids.append(id)
+                continue
             }
-            // Unknown chars silently dropped
+
+            // A vowel and its combining nasal mark can each have a token ID.
+            let scalars = symbol.unicodeScalars
+            guard scalars.count > 1 else { continue }
+            let scalarIDs = scalars.compactMap { vocab[String($0)] }
+            if scalarIDs.count == scalars.count {
+                ids.append(contentsOf: scalarIDs)
+            }
         }
 
         ids.append(eosId)

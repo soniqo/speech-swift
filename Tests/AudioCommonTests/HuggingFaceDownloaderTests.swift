@@ -1232,6 +1232,36 @@ final class UnreachableHubFallbackTests: XCTestCase {
         }
     }
 
+    func testNestedFallbackRequiresEveryIndexedShardWithoutRootConfig() async throws {
+        let dir = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let subfolder = "mlx/8bit"
+        let bundle = dir.appendingPathComponent(subfolder)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        for file in ["config.json", "vocab.json", "audio.safetensors"] {
+            try Data(count: 4).write(to: bundle.appendingPathComponent(file))
+        }
+        let index = #"{"weight_map":{"audio_tower.layer":"audio.safetensors","model.layer":"text.safetensors"}}"#
+        try Data(index.utf8).write(to: bundle.appendingPathComponent("model.safetensors.index.json"))
+
+        try await withDeadHub {
+            let options = DownloadOptions(retryDelaysSeconds: [])
+            do {
+                _ = try await HuggingFaceDownloader.downloadWeights(
+                    modelId: "org/model", to: dir, subfolder: subfolder,
+                    requiredFiles: ["config.json", "vocab.json"], downloadOptions: options)
+                XCTFail("An incomplete cache must not be used as a fallback")
+            } catch let error as DownloadError {
+                guard case .networkUnavailable = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+            try Data(count: 4).write(to: bundle.appendingPathComponent("text.safetensors"))
+            let weights = try await HuggingFaceDownloader.downloadWeights(
+                modelId: "org/model", to: dir, subfolder: subfolder,
+                requiredFiles: ["config.json", "vocab.json"], downloadOptions: options)
+            XCTAssertEqual(weights.map(\.lastPathComponent), ["audio.safetensors", "text.safetensors"])
+        }
+    }
+
     /// Same rule for the explicit-list paths, including bundle globs.
     func testDownloadFilesFallsBackWhenEveryPatternIsSatisfied() async throws {
         let dir = try makeScratch()
