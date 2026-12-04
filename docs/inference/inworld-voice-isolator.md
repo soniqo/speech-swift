@@ -14,6 +14,10 @@ coefficients, format manifest, license, and notices together. The runtime
 also accepts stages in the `.mlpackage` format. The bundle uses weights from
 the pinned Apache-2.0 checkpoint. [Upstream weights](https://huggingface.co/inworld/voice-isolator/tree/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970)
 
+On macOS 27 and later, tiled offline exports run flexible time attention on
+the CPU when the selected Core ML compute units include the GPU. This keeps
+short windows aligned with the reference output.
+
 ## CLI
 
 ```bash

@@ -66,7 +66,8 @@ struct InworldTiledBackbone {
         let fixedProjection = fullExtent && supportsOutputBackings && scanIndex != nil
         let fixedTile = fullExtent && supportsStaticTiles
         let useFixedFunction = fixedTile || fixedProjection
-        let model = try stage(stageIndex, fullTile: useFixedFunction)
+        let flexibleTimeAttention = !acrossBands && scanIndex == nil && !useFixedFunction
+        let model = try stage(stageIndex, fullTile: useFixedFunction, flexibleTimeAttention: flexibleTimeAttention)
         let merge = scanIndex == nil ? nil : try stage(stageIndex + 1, fullTile: fixedTile)
         let workspace = scanIndex == nil ? nil : try scan.workspace(tokens: rowLimit * steps)
         for i in windows.indices {
@@ -111,10 +112,21 @@ struct InworldTiledBackbone {
         }
     }
 
-    private func stage(_ index: Int, fullTile: Bool = false) throws -> MLModel {
+    private func stage(_ index: Int, fullTile: Bool = false, flexibleTimeAttention: Bool = false) throws -> MLModel {
         let configuration = MLModelConfiguration()
         configuration.computeUnits = computeUnits
         if fullTile { configuration.functionName = "full_tile" }
+        #if os(macOS)
+        if flexibleTimeAttention, #available(macOS 27, *) {
+            let units = CoreMLComputeUnitsResolver.resolved(default: computeUnits)
+            if units == .cpuAndGPU || units == .all {
+                // Flexible time attention produces incorrect GPU results on macOS 27.
+                // Pin the stage to CPU since CoreMLLoader reapplies the environment override.
+                configuration.computeUnits = .cpuOnly
+                return try MLModel(contentsOf: urls[index], configuration: configuration)
+            }
+        }
+        #endif
         return try CoreMLLoader.load(url: urls[index], configuration: configuration,
                                      name: "inworld-tiled-stage_\(index)")
     }
