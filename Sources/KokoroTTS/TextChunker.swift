@@ -2,30 +2,30 @@ import Foundation
 
 /// Splits text into pieces the fixed-capacity Kokoro graph can render.
 ///
-/// Mirrors speech-core's `chunk_text_for_synthesis` and
-/// `split_text_for_synthesis_retry`, so Apple and Android cut the same text
-/// in the same places. Pieces are packed greedily up to a token budget,
+/// Uses the boundary preferences of speech-core's `chunk_text_for_synthesis`
+/// and `split_text_for_synthesis_retry`. Pieces are packed greedily up to a token budget,
 /// preferring sentence boundaries, then clause boundaries (`,` `;` `:`), then
 /// words, then characters for a single oversized word. Punctuation is a
 /// boundary only when whitespace or the end of the text follows it, so
 /// "3.5", "1.000", "z.B." or "18:30" reach the phonemizer intact.
 enum KokoroTextChunker {
 
-    /// Packs `text` into chunks of at most `maxTokens`. A last chunk below
-    /// `minTailTokens` merges into its predecessor when the result stays
-    /// within `hardCapTokens`, the model's absolute input capacity.
-    /// Whitespace-only text yields no chunks.
+    /// Packs `text` using `maxTokens` as the budget. A single word can
+    /// exceed that budget up to `maxWordTokens`, when supplied. A last chunk
+    /// below `minTailTokens` merges into its predecessor within
+    /// `hardCapTokens`. Whitespace-only text yields no chunks.
     static func chunk(
         _ text: String,
         countTokens: (String) -> Int,
         maxTokens: Int,
         hardCapTokens: Int,
-        minTailTokens: Int
+        minTailTokens: Int,
+        maxWordTokens: Int? = nil
     ) -> [String] {
         guard maxTokens > 0 else { return [] }
         var chunks: [String] = []
         pack(splitUnits(text, isEnd: isSentenceEnd), countTokens: countTokens,
-             maxTokens: maxTokens, level: 0, into: &chunks)
+             maxTokens: maxTokens, maxWordTokens: maxWordTokens ?? maxTokens, level: 0, into: &chunks)
         if chunks.count >= 2, countTokens(chunks[chunks.count - 1]) < minTailTokens {
             let merged = chunks[chunks.count - 2] + " " + chunks[chunks.count - 1]
             if countTokens(merged) <= hardCapTokens {
@@ -127,13 +127,14 @@ enum KokoroTextChunker {
         return parts
     }
 
-    /// Greedily packs `units` into chunks of at most `maxTokens`; a unit too
-    /// large on its own is refined at the next level (clauses, then words,
-    /// then characters).
+    /// Greedily packs `units` and refines over-budget phrases into clauses
+    /// or words. An oversized word can use the separate word budget before
+    /// character splitting is needed.
     private static func pack(
         _ units: [String],
         countTokens: (String) -> Int,
         maxTokens: Int,
+        maxWordTokens: Int,
         level: Int,
         into out: inout [String]
     ) {
@@ -148,7 +149,8 @@ enum KokoroTextChunker {
                 out.append(acc)
                 acc = ""
             }
-            if countTokens(unit) <= maxTokens {
+            let unitTokens = countTokens(unit)
+            if unitTokens <= maxTokens {
                 acc = unit
                 continue
             }
@@ -162,9 +164,14 @@ enum KokoroTextChunker {
                 finer = splitWords(unit)
             }
             if level >= 2 || finer.count <= 1 {
-                out.append(contentsOf: splitCharacters(unit, countTokens: countTokens, maxTokens: maxTokens))
+                if unitTokens <= maxWordTokens {
+                    out.append(unit)
+                } else {
+                    out.append(contentsOf: splitCharacters(unit, countTokens: countTokens, maxTokens: maxTokens))
+                }
             } else {
-                pack(finer, countTokens: countTokens, maxTokens: maxTokens, level: level + 1, into: &out)
+                pack(finer, countTokens: countTokens, maxTokens: maxTokens,
+                     maxWordTokens: maxWordTokens, level: level + 1, into: &out)
             }
         }
         if !acc.isEmpty { out.append(acc) }

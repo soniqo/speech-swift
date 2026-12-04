@@ -39,6 +39,44 @@ final class KokoroTextChunkerTests: XCTestCase {
         XCTAssertEqual(KokoroTTSModel.chunkPlan(a + " Thank you.", countTokens: count), [a, "Thank you."])
     }
 
+    func testSlowPlanReducesBudgetAndTailMergeCap() {
+        let sentence = "The first sentence is fairly long already, I see."
+        let tail = "See me now."
+        let text = sentence + " " + tail
+        XCTAssertEqual(count(sentence), 43)
+        XCTAssertEqual(count(tail), 11)
+        XCTAssertEqual(count(text), 52)
+        XCTAssertEqual(KokoroTTSModel.chunkPlan(text, countTokens: count, speed: 0.8), [sentence, tail])
+        XCTAssertEqual(KokoroTTSModel.chunkPlan(text, countTokens: count), [text])
+    }
+
+    func testSlowPlanSplitsSentenceAboveScaledMergeCap() {
+        let text = "I moved the planning meeting with the design team to Thursday."
+        XCTAssertEqual(count(text), 54)
+        let plan = KokoroTTSModel.chunkPlan(text, countTokens: count, speed: 0.8)
+        XCTAssertEqual(plan.joined(separator: " "), text)
+        XCTAssertGreaterThan(plan.count, 1)
+        XCTAssertTrue(plan.allSatisfy { count($0) <= 44 })
+    }
+
+    func testQuarterSpeedKeepsWordAboveReducedBudgetWhole() {
+        let word = "pronunciation"
+        let text = "Correct " + word + " matters."
+        XCTAssertEqual(count(word), 15)
+        XCTAssertEqual(KokoroTTSModel.chunkPlan(word, countTokens: count, speed: 0.25), [word])
+        XCTAssertEqual(
+            KokoroTTSModel.chunkPlan(text, countTokens: count, speed: 0.25),
+            ["Correct", word, "matters."])
+    }
+
+    func testQuarterSpeedSplitsWordAboveNormalBudget() {
+        let word = String(repeating: "x", count: 60)
+        let plan = KokoroTTSModel.chunkPlan(word, countTokens: count, speed: 0.25)
+        XCTAssertGreaterThan(plan.count, 1)
+        XCTAssertEqual(plan.joined(), word)
+        XCTAssertTrue(plan.allSatisfy { count($0) <= 14 })
+    }
+
     // MARK: - Packing
 
     func testEmptyAndWhitespace() {

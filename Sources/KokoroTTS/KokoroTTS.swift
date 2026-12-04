@@ -72,8 +72,8 @@ public final class KokoroTTSModel {
 
     /// Synthesize speech from text.
     ///
-    /// The text is split into chunks of up to 56 phoneme tokens, about what
-    /// the 5 s graph holds at the models' speech rate, preferring sentence
+    /// The text is split using a budget of 56 phoneme tokens at normal
+    /// speed and a smaller budget at slower speeds. Splits prefer sentence
     /// ends, then clauses, then words. Each chunk renders in one call and the
     /// audio is concatenated, so short text is a single call. A chunk whose
     /// speech would still overrun the graph's output window is split again
@@ -125,7 +125,7 @@ public final class KokoroTTSModel {
         // chunk and renders in one call; rendering longer text whole first
         // would only overrun the 5 s window and cost a discarded pass.
         let chunks = Self.chunkPlan(
-            text, countTokens: { tokenIds($0).count },
+            text, countTokens: { tokenIds($0).count }, speed: speed,
             capacity: min(config.maxPhonemeLength, Self.inputSlots))
 
         guard !chunks.isEmpty else {
@@ -138,7 +138,7 @@ public final class KokoroTTSModel {
             // come back together, so the final piece is known when emitted.
             let pieces = try renderChunk(
                 chunk, network: network, style: styleVector, speed: speed,
-                tokenIds: tokenIds, depth: 0)
+                tokenIds: tokenIds, depth: 0, standalone: chunks.count == 1)
             for (pieceIndex, var piece) in pieces.enumerated() {
                 // A short fade-in keeps the seam between pieces click-free.
                 if emitted { fadeIn(&piece) }
@@ -149,16 +149,21 @@ public final class KokoroTTSModel {
         }
     }
 
-    /// The chunks `text` renders as: packed to `chunkTokenBudget`, with a
-    /// short last chunk merged only within `chunkTokenHardCap`.
+    /// Pack for the graph's fixed time window. Slower speech needs fewer
+    /// tokens per pass, including when merging a short final chunk.
     static func chunkPlan(
         _ text: String,
         countTokens: (String) -> Int,
+        speed: Float = 1,
         capacity: Int = inputSlots
     ) -> [String] {
-        KokoroTextChunker.chunk(
-            text, countTokens: countTokens, maxTokens: chunkTokenBudget,
-            hardCapTokens: min(chunkTokenHardCap, capacity), minTailTokens: minTailTokens)
+        let scale = speed > 0 && speed < 1 ? speed : 1
+        let budget = max(minTailTokens, Int(Float(chunkTokenBudget) * scale))
+        let hardCap = max(budget, Int(Float(chunkTokenHardCap) * scale))
+        return KokoroTextChunker.chunk(
+            text, countTokens: countTokens, maxTokens: min(budget, capacity),
+            hardCapTokens: min(hardCap, capacity), minTailTokens: minTailTokens,
+            maxWordTokens: min(chunkTokenBudget, capacity))
     }
 
     /// Renders one chunk, splitting it again while its speech would overrun
@@ -169,13 +174,15 @@ public final class KokoroTTSModel {
         style: [Float],
         speed: Float,
         tokenIds: (String) -> [Int],
-        depth: Int
+        depth: Int,
+        standalone: Bool = false
     ) throws -> [[Float]] {
         let ids = tokenIds(text)
         let capacity = min(config.maxPhonemeLength, Self.inputSlots)
         var unsplit: [Float]?
         if ids.count <= capacity {
-            let pass = try runModel(tokenIds: ids, network: network, style: style, speed: speed)
+            let modelIds = Self.modelTokenIds(ids, standalone: standalone)
+            let pass = try runModel(tokenIds: modelIds, network: network, style: style, speed: speed)
             if !pass.overran { return [pass.audio] }
             unsplit = pass.audio
         }
@@ -196,6 +203,17 @@ public final class KokoroTTSModel {
         if let unsplit { return [unsplit] }
         let clipped = Array(ids.prefix(capacity - 1)) + [phonemizer.eosId]
         return [try runModel(tokenIds: clipped, network: network, style: style, speed: speed).audio]
+    }
+
+    /// Preserve the Core ML model's historical input for standalone prompts
+    /// with up to four phoneme or punctuation tokens. These very short
+    /// prompts can contain extra spoken sounds with the reference boundaries.
+    static func modelTokenIds(_ ids: [Int], standalone: Bool) -> [Int] {
+        guard standalone, (3...6).contains(ids.count) else { return ids }
+        var result = ids
+        result[0] = 1
+        result[result.count - 1] = 2
+        return result
     }
 
     /// One pass of the end-to-end graph. `overran` is set when the predicted
