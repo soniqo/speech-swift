@@ -31,6 +31,13 @@ final class ParakeetASRTests: XCTestCase {
         XCTAssertEqual(ParakeetASRModel.iosModelId, "aufklarer/Parakeet-TDT-v3-CoreML-INT8-iOS-5s")
     }
 
+    func testJointComputeUnitsExcludeNeuralEngine() {
+        XCTAssertEqual(ParakeetASRModel.jointComputeUnits(for: .cpuOnly), .cpuOnly)
+        XCTAssertEqual(ParakeetASRModel.jointComputeUnits(for: .cpuAndNeuralEngine), .cpuOnly)
+        XCTAssertEqual(ParakeetASRModel.jointComputeUnits(for: .cpuAndGPU), .cpuAndGPU)
+        XCTAssertEqual(ParakeetASRModel.jointComputeUnits(for: .all), .cpuAndGPU)
+    }
+
     func testConfigCodable() throws {
         let original = ParakeetConfig.default
         let data = try JSONEncoder().encode(original)
@@ -166,6 +173,7 @@ final class E2EParakeetASRTests: XCTestCase {
 
     func testTranscription() async throws {
         let model = try await ParakeetASRModel.fromPretrained(modelId: Self.modelId)
+        try model.warmUp()
 
         guard let audioURL = Bundle.module.url(forResource: "test_audio", withExtension: "wav") else {
             throw XCTSkip("test_audio.wav not found in test resources")
@@ -179,7 +187,7 @@ final class E2EParakeetASRTests: XCTestCase {
         let lower = result.lowercased()
         XCTAssertTrue(lower.contains("guarantee"), "Should contain 'guarantee', got: \(result)")
         XCTAssertTrue(lower.contains("replacement"), "Should contain 'replacement', got: \(result)")
-        XCTAssertTrue(lower.contains("shipped"), "Should contain 'shipped', got: \(result)")
+        XCTAssertTrue(lower.contains("shipped tomorrow"), "Should retain the end of the sentence, got: \(result)")
     }
 
     func testWordConfidenceFromRealAudio() async throws {

@@ -36,6 +36,8 @@ swift test --no-parallel --disable-sandbox --filter 'ParakeetASRTests.(MelContra
 
 The FastConformer encoder runs on the Apple Neural Engine via CoreML. The encoder produces per-frame audio representations. The joint network combines these with the predictor state to produce token and duration logits.
 
+Parakeet defaults the joint network to CPU execution because the exported model's FP16 softmax can erase token scores on the Neural Engine. `SPEECH_COREML_COMPUTE_UNITS=cpuAndNeuralEngine` keeps the joint on the CPU. `cpuAndGPU` and `all` permit both CPU and GPU for the joint.
+
 - **First inference**: ~3s due to CoreML model compilation and ANE scheduling. The compiled model is cached by CoreML for subsequent runs.
 - **Subsequent inference**: ~0.6s for 20s of audio (RTF ~0.03).
 

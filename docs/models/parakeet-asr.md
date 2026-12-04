@@ -46,7 +46,9 @@ The model is split into 3 CoreML sub-models for optimal compute unit placement:
 |-------|---------|--------------|---------|
 | `encoder.mlmodelc` | CPU + Neural Engine | INT8 palettized | Mel → 1024-dim encoded features |
 | `decoder.mlmodelc` | CPU + Neural Engine | None | LSTM prediction network |
-| `joint.mlmodelc` | CPU + Neural Engine | None | Dual-head token + duration logits |
+| `joint.mlmodelc` | CPU | None | Dual-head token + duration logits |
+
+The table shows the default compute choices on a physical device. The shipped joint models apply softmax and log in FP16. On the Neural Engine, small token probabilities can round to zero before the log, erasing the score differences that the decoder needs. The runtime keeps the joint on CPU by default and allows CPU + GPU for the joint when requested through `SPEECH_COREML_COMPUTE_UNITS=cpuAndGPU` or `all`.
 
 Default model (`aufklarer/Parakeet-TDT-v3-CoreML-INT8-30s`):
 - **INT8** palettized encoder — ~50% size reduction, best quality/speed balance
