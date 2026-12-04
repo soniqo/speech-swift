@@ -20,7 +20,8 @@ final class HindiPhonemizer {
         "p": "p", "b": "b", "m": "m",
         "y": "j", "r": "ɾ", "l": "l", "v": "ʋ",
         "s": "s", "h": "ɦ",
-        "ṛ": "ɾ", "ṁ": "̃",
+        // Apple transliterates chandrabindu as m with a combining U+0310.
+        "ṛ": "ɾ", "ṁ": "\u{0303}", "m\u{0310}": "\u{0303}",
     ]
 
     private static let vowelMap: [String: String] = [
@@ -145,6 +146,7 @@ final class HindiPhonemizer {
             i += 1
         }
 
-        return result
+        // The nasal mark belongs on the vowel before its length mark.
+        return result.replacingOccurrences(of: "ː\u{0303}", with: "\u{0303}ː")
     }
 }
