@@ -474,7 +474,7 @@ public class ParakeetASRModel {
 
         // Step 5: Load CoreML models (encoder, decoder, joint — no preprocessor)
         progressHandler?(0.80, "Loading CoreML models...")
-        // Compute-unit preference per platform:
+        // Encoder and decoder compute-unit preference per platform:
         //   iOS Simulator: pin `.cpuOnly`. The simulator has no MPSGraph
         //     backend ("Espresso compiled without MPSGraph engine") — any
         //     other choice silently falls back to a partial CPU/GPU mix
@@ -500,8 +500,8 @@ public class ParakeetASRModel {
         let (decoder, _) = try loadCoreMLModelWithFallback(
             name: "decoder", from: resolvedCacheDir, computeUnitsToTry: computeUnitsToTry)
         progressHandler?(0.95, "Loading joint network...")
-        let (joint, _) = try loadCoreMLModelWithFallback(
-            name: "joint", from: resolvedCacheDir, computeUnitsToTry: computeUnitsToTry)
+        let jointUnits = jointComputeUnits(for: CoreMLComputeUnitsResolver.resolved(default: .cpuOnly))
+        let joint = try loadCoreMLModel(name: "joint", from: resolvedCacheDir, computeUnits: jointUnits)
 
         let supportedMelLengths = discoverSupportedMelLengths(from: encoder)
         AudioLog.modelLoading.info("Parakeet encoder accepts mel frame counts: \(supportedMelLengths)")
@@ -518,6 +518,15 @@ public class ParakeetASRModel {
             supportedMelLengths: supportedMelLengths,
             encoderComputeUnits: encoderUnits
         )
+    }
+
+    static func jointComputeUnits(for requested: MLComputeUnits) -> MLComputeUnits {
+        // The shipped joint models' FP16 softmax can underflow on the Neural Engine
+        // and erase the token ranking before the log (issue #564).
+        switch requested {
+        case .cpuAndGPU, .all: return .cpuAndGPU
+        default: return .cpuOnly
+        }
     }
 
     /// Read the encoder's mel input shape constraint and return the supported
@@ -579,8 +588,9 @@ public class ParakeetASRModel {
         var lastError: Error?
         for computeUnits in computeUnitsToTry {
             do {
+                let resolvedUnits = CoreMLComputeUnitsResolver.resolved(default: computeUnits)
                 let model = try loadCoreMLModel(
-                    name: name, from: directory, computeUnits: computeUnits)
+                    name: name, from: directory, computeUnits: resolvedUnits)
                 return (model, computeUnits)
             } catch {
                 lastError = error
@@ -606,7 +616,7 @@ public class ParakeetASRModel {
         }
 
         let mlConfig = MLModelConfiguration()
-        mlConfig.computeUnits = CoreMLComputeUnitsResolver.resolved(default: computeUnits)
+        mlConfig.computeUnits = computeUnits
 
         do {
             let model = try MLModel(contentsOf: modelURL, configuration: mlConfig)
