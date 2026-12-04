@@ -45,7 +45,7 @@ if [[ -z "$ONLY_FILTER" && "${E2E_SKIP_UNIT:-0}" != "1" ]]; then
   UNIT_SKIPS=(
     E2E StreamingASRTests ForcedAlignerTests SileroVADTests SpeechVADTests
     WeSpeakerTests SortformerTests PersonaPlexTests
-    CosyVoiceTTSTests KokoroTTSTests StreamingAudioPlayerTests
+    CosyVoiceTTSTests StreamingAudioPlayerTests
   )
   UNIT_ARGS=()
   for SUITE in "${UNIT_SKIPS[@]}"; do UNIT_ARGS+=(--skip "$SUITE"); done
