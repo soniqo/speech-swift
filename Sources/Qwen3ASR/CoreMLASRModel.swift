@@ -34,12 +34,17 @@ public class CoreMLASRModel {
     /// propagated into both calls silently overrode the decoder's stated
     /// `.cpuAndNeuralEngine` default with `.all`, costing real ANE
     /// throughput on the full-pipeline path.
+    ///
+    /// - Parameter embeddingComputeUnits: Compute units for the text embedding
+    ///   model. If omitted, the embedding uses `decoderComputeUnits`. Use
+    ///   `.cpuOnly` to skip Neural Engine compilation for the embedding.
     public static func fromPretrained(
         encoderModelId: String = CoreMLASREncoder.defaultModelId,
         decoderModelId: String = CoreMLASREncoder.defaultModelId,
         tokenizerModelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
         encoderComputeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .all),
         decoderComputeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
+        embeddingComputeUnits: MLComputeUnits? = nil,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
         downloadOptions: DownloadOptions = .init(),
@@ -62,6 +67,7 @@ public class CoreMLASRModel {
         let dec = try await CoreMLTextDecoder.fromPretrained(
             modelId: decoderModelId,
             computeUnits: decoderComputeUnits,
+            embeddingComputeUnits: embeddingComputeUnits,
             cacheDir: cacheDir,
             offlineMode: offlineMode,
             downloadOptions: downloadOptions
