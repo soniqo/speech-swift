@@ -79,19 +79,17 @@ public class CoreMLTextDecoder {
     /// ``embedding.mlmodelc``, ``decoder_part1.mlmodelc`` and ``decoder_part2.mlmodelc``.
     ///
     /// - Parameter embeddingComputeUnits: Compute units for the embedding
-    ///   lookup only. `nil` uses `computeUnits`. The embedding is a table
-    ///   lookup: `.cpuOnly` runs it as fast as the Neural Engine does, and
-    ///   skips its Neural Engine compile, which on an iPhone 16 takes about
-    ///   5 s on every first load after an app install or update.
+    ///   lookup. `nil` uses `computeUnits`. Use `.cpuOnly` to skip Neural
+    ///   Engine compilation for the embedding model.
     public static func load(
         from directory: URL,
         computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
         embeddingComputeUnits: MLComputeUnits? = nil
     ) throws -> CoreMLTextDecoder {
-        let config = MLModelConfiguration()
-        config.computeUnits = computeUnits
-        let embeddingConfig = MLModelConfiguration()
-        embeddingConfig.computeUnits = embeddingComputeUnits ?? computeUnits
+        let configurations = makeConfigurations(
+            computeUnits: computeUnits,
+            embeddingComputeUnits: embeddingComputeUnits
+        )
 
         var maxSeq = 1024
         var vocabSize = 151936
@@ -128,9 +126,9 @@ public class CoreMLTextDecoder {
                 reason: "CoreML decoder_part2 not found in \(directory.path)")
         }
 
-        let embModel = try MLModel(contentsOf: embURL, configuration: embeddingConfig)
-        let p1Model = try MLModel(contentsOf: p1URL, configuration: config)
-        let p2Model = try MLModel(contentsOf: p2URL, configuration: config)
+        let embModel = try MLModel(contentsOf: embURL, configuration: configurations.embedding)
+        let p1Model = try MLModel(contentsOf: p1URL, configuration: configurations.decoder)
+        let p2Model = try MLModel(contentsOf: p2URL, configuration: configurations.decoder)
 
         return CoreMLTextDecoder(
             embeddingModel: embModel,
@@ -144,6 +142,9 @@ public class CoreMLTextDecoder {
     }
 
     /// Load from HuggingFace.
+    ///
+    /// - Parameter embeddingComputeUnits: Compute units for the embedding
+    ///   lookup. If omitted, the embedding uses `computeUnits`.
     public static func fromPretrained(
         modelId: String = defaultModelId,
         computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
@@ -179,6 +180,17 @@ public class CoreMLTextDecoder {
 
     /// The compute units the embedding model was loaded with.
     var embeddingComputeUnits: MLComputeUnits { embeddingModel.configuration.computeUnits }
+
+    static func makeConfigurations(
+        computeUnits: MLComputeUnits,
+        embeddingComputeUnits: MLComputeUnits?
+    ) -> (decoder: MLModelConfiguration, embedding: MLModelConfiguration) {
+        let decoder = MLModelConfiguration()
+        decoder.computeUnits = computeUnits
+        let embedding = MLModelConfiguration()
+        embedding.computeUnits = embeddingComputeUnits ?? computeUnits
+        return (decoder, embedding)
+    }
 
     /// Warm up the three models so the first real call doesn't pay
     /// the ANE compile / load latency. Uses throwaway MLStates so the

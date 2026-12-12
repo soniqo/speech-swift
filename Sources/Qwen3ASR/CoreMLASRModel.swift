@@ -34,6 +34,10 @@ public class CoreMLASRModel {
     /// propagated into both calls silently overrode the decoder's stated
     /// `.cpuAndNeuralEngine` default with `.all`, costing real ANE
     /// throughput on the full-pipeline path.
+    ///
+    /// - Parameter embeddingComputeUnits: Compute units for the text embedding
+    ///   model. If omitted, the embedding uses `decoderComputeUnits`. Use
+    ///   `.cpuOnly` to skip Neural Engine compilation for the embedding.
     public static func fromPretrained(
         encoderModelId: String = CoreMLASREncoder.defaultModelId,
         decoderModelId: String = CoreMLASREncoder.defaultModelId,

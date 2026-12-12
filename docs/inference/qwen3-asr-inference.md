@@ -212,6 +212,24 @@ All three are dtype- and stride-aware and bounds-check against the tensor's real
 
 Only `CoreMLASRModel.transcribeWithoutMLX(...)` (and its wrapper `transcribeBackgroundSafe(...)`) is free of MLXArray operations end to end, so it is the one that is safe under iOS background execution. `CoreMLASRModel.transcribe(...)` dispatches all three models through CoreML but still round-trips through MLXArray for mel extraction and encoder output, both of which evaluate on Metal.
 
+### Text embedding compute units
+
+Use `embeddingComputeUnits: .cpuOnly` to load the text embedding on the CPU
+and skip Neural Engine compilation for that model. The encoder and both
+decoder parts use their own settings. Omitting `embeddingComputeUnits` makes
+the embedding inherit `decoderComputeUnits` from `CoreMLASRModel.fromPretrained`.
+
+```swift
+import Qwen3ASR
+
+let model = try await CoreMLASRModel.fromPretrained(
+    embeddingComputeUnits: .cpuOnly
+)
+```
+
+`CoreMLTextDecoder.load` and `CoreMLTextDecoder.fromPretrained` accept the
+same override and use their `computeUnits` argument when it is omitted.
+
 ### Why the rebuild
 
 The previous export ran **unmasked global self-attention** over mel padded to enumerated buckets `[100, 200, 400, 600, 800, 1000, 1500, 2000, 3000]`. Trailing zero-padded mel frames contaminated the real audio embeddings via attention, and the text decoder emitted `<|im_end|>` right after the first sentence-final period — 24.88% WER on LibriSpeech test-clean vs 1.82% for the same 0.6B-8bit weights via MLX. The rebuilt export brings WER on the same fixture to **3.02%** and is ~4.7× faster (24 ms vs 113 ms per call on M5 Pro).
