@@ -77,12 +77,21 @@ public class CoreMLTextDecoder {
 
     /// Load decoder models from a directory containing
     /// ``embedding.mlmodelc``, ``decoder_part1.mlmodelc`` and ``decoder_part2.mlmodelc``.
+    ///
+    /// - Parameter embeddingComputeUnits: Compute units for the embedding
+    ///   lookup only. `nil` uses `computeUnits`. The embedding is a table
+    ///   lookup: `.cpuOnly` runs it as fast as the Neural Engine does, and
+    ///   skips its Neural Engine compile, which on an iPhone 16 takes about
+    ///   5 s on every first load after an app install or update.
     public static func load(
         from directory: URL,
-        computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine)
+        computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
+        embeddingComputeUnits: MLComputeUnits? = nil
     ) throws -> CoreMLTextDecoder {
         let config = MLModelConfiguration()
         config.computeUnits = computeUnits
+        let embeddingConfig = MLModelConfiguration()
+        embeddingConfig.computeUnits = embeddingComputeUnits ?? computeUnits
 
         var maxSeq = 1024
         var vocabSize = 151936
@@ -119,7 +128,7 @@ public class CoreMLTextDecoder {
                 reason: "CoreML decoder_part2 not found in \(directory.path)")
         }
 
-        let embModel = try MLModel(contentsOf: embURL, configuration: config)
+        let embModel = try MLModel(contentsOf: embURL, configuration: embeddingConfig)
         let p1Model = try MLModel(contentsOf: p1URL, configuration: config)
         let p2Model = try MLModel(contentsOf: p2URL, configuration: config)
 
@@ -138,6 +147,7 @@ public class CoreMLTextDecoder {
     public static func fromPretrained(
         modelId: String = defaultModelId,
         computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
+        embeddingComputeUnits: MLComputeUnits? = nil,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
         downloadOptions: DownloadOptions = .init(),
@@ -162,10 +172,13 @@ public class CoreMLTextDecoder {
         }
 
         progressHandler?(0.9, "Loading CoreML decoder...")
-        let decoder = try load(from: cacheDir, computeUnits: computeUnits)
+        let decoder = try load(from: cacheDir, computeUnits: computeUnits, embeddingComputeUnits: embeddingComputeUnits)
         progressHandler?(1.0, "Ready")
         return decoder
     }
+
+    /// The compute units the embedding model was loaded with.
+    var embeddingComputeUnits: MLComputeUnits { embeddingModel.configuration.computeUnits }
 
     /// Warm up the three models so the first real call doesn't pay
     /// the ANE compile / load latency. Uses throwaway MLStates so the

@@ -70,6 +70,38 @@ final class E2ECoreMLASRTests: XCTestCase {
         }
     }
 
+    /// `embeddingComputeUnits: .cpuOnly` moves only the embedding lookup off
+    /// the Neural Engine, which skips its device compile, and still transcribes.
+    func testCoreMLEmbeddingOnCPU() async throws {
+        let asr: CoreMLASRModel
+        do {
+            asr = try await CoreMLASRModel.fromPretrained(
+                decoderComputeUnits: .cpuAndNeuralEngine,
+                embeddingComputeUnits: .cpuOnly)
+        } catch {
+            throw XCTSkip("CoreML ASR bundle unavailable: \(error)")
+        }
+        XCTAssertEqual(asr.decoder.embeddingComputeUnits, .cpuOnly)
+
+        let audio = try loadFixture("test_audio")
+        let result = try asr.transcribeWithoutMLX(audio: audio, sampleRate: 16000, language: "english")
+        for word in ["guarantee", "replacement", "shipped", "tomorrow"] {
+            XCTAssertTrue(result.lowercased().contains(word),
+                          "Missing expected word '\(word)' — raw=\"\(result)\"")
+        }
+    }
+
+    /// Without `embeddingComputeUnits`, the embedding follows the decoder's units.
+    func testCoreMLEmbeddingFollowsDecoderByDefault() async throws {
+        let asr: CoreMLASRModel
+        do {
+            asr = try await CoreMLASRModel.fromPretrained(decoderComputeUnits: .cpuAndNeuralEngine)
+        } catch {
+            throw XCTSkip("CoreML ASR bundle unavailable: \(error)")
+        }
+        XCTAssertEqual(asr.decoder.embeddingComputeUnits, .cpuAndNeuralEngine)
+    }
+
     // MARK: - MLX-free path
 
     /// Load a fixture at 16 kHz.

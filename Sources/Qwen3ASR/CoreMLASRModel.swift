@@ -40,6 +40,7 @@ public class CoreMLASRModel {
         tokenizerModelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
         encoderComputeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .all),
         decoderComputeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
+        embeddingComputeUnits: MLComputeUnits? = nil,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
         downloadOptions: DownloadOptions = .init(),
@@ -62,6 +63,7 @@ public class CoreMLASRModel {
         let dec = try await CoreMLTextDecoder.fromPretrained(
             modelId: decoderModelId,
             computeUnits: decoderComputeUnits,
+            embeddingComputeUnits: embeddingComputeUnits,
             cacheDir: cacheDir,
             offlineMode: offlineMode,
             downloadOptions: downloadOptions
