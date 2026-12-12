@@ -191,7 +191,7 @@ public protocol TurnCompletionProvider: AnyObject {
 }
 ```
 
-**Conforming types:** `SmartTurnModel` (Core ML, `SpeechVAD`) — see [Smart Turn model doc](models/smart-turn-v3.md).
+**Conforming types:** [`SmartTurnModel`](models/smart-turn-v3.md) (Core ML, `SpeechVAD`), [`IssenEOTCoreMLModel`](inference/issen-eot.md) (Core ML, `Qwen3ASR`) and `IssenEOTModel` (MLX, `Qwen3ASR`).
 
 ### SpeakerEmbeddingModel
 

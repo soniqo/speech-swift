@@ -195,22 +195,10 @@ public class FloatTextModel: Module {
             fatalError("Either inputIds or inputsEmbeds must be provided")
         }
 
-        let seqLen = hiddenStates.dim(1)
-
-        let mask: MLXArray?
-        if let providedMask = attentionMask {
-            mask = providedMask
-        } else if seqLen == 1 {
-            mask = nil
-        } else {
-            let cacheLen = cache?.first?.0.dim(2) ?? 0
-            let totalLen = seqLen + cacheLen
-            let rows = (MLXArray(0..<Int32(seqLen)) + Int32(cacheLen)).expandedDimensions(axis: 1)
-            let cols = MLXArray(0..<Int32(totalLen)).expandedDimensions(axis: 0)
-            mask = MLX.where(cols .> rows, MLXArray(Float(-1e9)), MLXArray(Float(0)))
-                .expandedDimensions(axes: [0, 1])
-                .asType(hiddenStates.dtype)
-        }
+        let mask = attentionMask ?? causalMask(
+            sequenceLength: hiddenStates.dim(1),
+            cacheLength: cache?.first?.0.dim(2) ?? 0,
+            dtype: hiddenStates.dtype)
 
         var newCache: [(MLXArray, MLXArray)] = []
         for (i, layer) in layers.enumerated() {
@@ -222,6 +210,33 @@ public class FloatTextModel: Module {
 
         hiddenStates = norm(hiddenStates)
         return (hiddenStates, newCache)
+    }
+
+    /// One causal pass with the final token state at the requested layer depths.
+    func prefill(
+        _ embeddings: MLXArray,
+        tapping depths: [Int]
+    ) -> (sequence: MLXArray, taps: [MLXArray]) {
+        let sequenceLength = embeddings.dim(1)
+        let mask = causalMask(sequenceLength: sequenceLength, cacheLength: 0, dtype: embeddings.dtype)
+        var hidden = embeddings
+        var taps: [MLXArray] = []
+        for (index, layer) in layers.enumerated() {
+            hidden = layer(hidden, attentionMask: mask).0
+            if depths.contains(index + 1) {
+                taps.append(hidden[0..., sequenceLength - 1, 0...])
+            }
+        }
+        return (norm(hidden), taps)
+    }
+
+    private func causalMask(sequenceLength: Int, cacheLength: Int, dtype: DType) -> MLXArray? {
+        guard sequenceLength > 1 else { return nil }
+        let rows = (MLXArray(0..<Int32(sequenceLength)) + Int32(cacheLength)).expandedDimensions(axis: 1)
+        let columns = MLXArray(0..<Int32(sequenceLength + cacheLength)).expandedDimensions(axis: 0)
+        return MLX.where(columns .> rows, MLXArray(Float(-1e9)), MLXArray(Float(0)))
+            .expandedDimensions(axes: [0, 1])
+            .asType(dtype)
     }
 }
 
