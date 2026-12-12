@@ -216,9 +216,14 @@ public struct TranscribeCommand: ParsableCommand {
             print("  Loaded \(audio.count) samples (\(String(format: "%.2f", duration))s)")
 
             print("Loading Cohere Transcribe model: \(modelId)")
-            let asrModel = try await CohereTranscribeModel.load(
-                modelId,
-                progressHandler: { reportProgress($0, "Downloading") })
+            let asrModel: any SpeechRecognitionModel
+            if CohereTranscribeV2Model.isV2Checkpoint(modelId) {
+                asrModel = try await CohereTranscribeV2Model.load(
+                    modelId, progressHandler: { reportProgress($0, "Downloading") })
+            } else {
+                asrModel = try await CohereTranscribeModel.load(
+                    modelId, progressHandler: { reportProgress($0, "Downloading") })
+            }
 
             print("Transcribing...")
             let startTime = CFAbsoluteTimeGetCurrent()

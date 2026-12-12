@@ -68,17 +68,24 @@ public final class CohereTranscribeTokenizer: @unchecked Sendable {
     }
 
     public static func languageToken(for language: String) -> String {
-        let code = language.lowercased().split(separator: "-").first.map(String.init) ?? "en"
+        let code = languageCode(for: language)
+        return "<|\(supportedLanguages.contains(code) ? code : "en")|>"
+    }
+
+    static func languageCode(for language: String) -> String {
+        let code = language.lowercased().split(separator: "-").first.map(String.init) ?? ""
         let aliases: [String: String] = [
             "english": "en", "french": "fr", "german": "de", "spanish": "es",
             "italian": "it", "portuguese": "pt", "dutch": "nl", "polish": "pl",
             "greek": "el", "arabic": "ar", "japanese": "ja", "chinese": "zh",
             "vietnamese": "vi", "korean": "ko",
         ]
-        let supported = Set(["en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko"])
-        let resolved = aliases[code] ?? (supported.contains(code) ? code : "en")
-        return "<|\(resolved)|>"
+        return aliases[code] ?? code
     }
+
+    private static let supportedLanguages: Set<String> = [
+        "en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko",
+    ]
 
     private static func decodeBytePiece(_ piece: String) -> UInt8? {
         guard piece.hasPrefix("<0x"), piece.hasSuffix(">"), piece.count == 6 else { return nil }

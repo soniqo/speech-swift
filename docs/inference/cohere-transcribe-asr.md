@@ -1,5 +1,7 @@
 # Cohere Transcribe inference
 
+For the December checkpoints, see [Cohere Transcribe 2 and Nano inference](cohere-transcribe-v2.md).
+
 Import `CohereTranscribeASR` and load either a local model directory or a
 published Hugging Face bundle:
 
