@@ -360,6 +360,15 @@ public class Qwen3AudioEncoder: Module {
     /// Input: [batch, mel_bins, time]
     /// Output: [time', output_dim] (no batch dim, matching Python)
     public func callAsFunction(_ melFeatures: MLXArray) -> MLXArray {
+        encode(melFeatures).embeddings
+    }
+
+    /// Also exposes the normalized acoustic sequence before the text projection.
+    func encode(
+        _ melFeatures: MLXArray,
+        preserveInputPrecision: Bool = false,
+        transformLayerOutput: ((Int, MLXArray) -> MLXArray)? = nil
+    ) -> (embeddings: MLXArray, acousticStates: MLXArray) {
         let timeFrames = melFeatures.dim(2)
         let chunkSize = config.nWindow * 2  // 100
 
@@ -436,7 +445,7 @@ public class Qwen3AudioEncoder: Module {
             cachedPosEmbeddings[timeAfterConv] = computed
             posEmbed = computed
         }
-        x = x + posEmbed  // Broadcasting: [numChunks, time, 896] + [1, time, 896]
+        x = x + (preserveInputPrecision ? posEmbed.asType(x.dtype) : posEmbed)
 
         // Calculate valid lengths after CNN for each chunk
         var featureLensAfterCnn = [Int]()
@@ -486,27 +495,25 @@ public class Qwen3AudioEncoder: Module {
         }
 
         // Create block attention mask
-        let attentionMask = createBlockAttentionMask(seqLen: totalTokens, cuSeqlens: cuSeqlens)
+        let blockMask = createBlockAttentionMask(seqLen: totalTokens, cuSeqlens: cuSeqlens)
+        let attentionMask = preserveInputPrecision ? blockMask.asType(hiddenStates.dtype) : blockMask
 
         // Add batch dimension for transformer: [1, totalTokens, 896]
         hiddenStates = hiddenStates.expandedDimensions(axis: 0)
 
         // Apply transformer layers with attention mask
-        for layer in layers {
+        for (index, layer) in layers.enumerated() {
             hiddenStates = layer(hiddenStates, attentionMask: attentionMask)
+            if let transformLayerOutput {
+                hiddenStates = transformLayerOutput(index, hiddenStates)
+            }
         }
 
         // Remove batch dimension: [totalTokens, 896]
-        hiddenStates = hiddenStates.squeezed(axis: 0)
-
-        // Post processing
-        hiddenStates = lnPost(hiddenStates)
+        let acousticStates = lnPost(hiddenStates.squeezed(axis: 0))
 
         // Project to text model dimension (GELU activation)
-        hiddenStates = proj1(hiddenStates)
-        hiddenStates = gelu(hiddenStates)
-        hiddenStates = proj2(hiddenStates)
-
-        return hiddenStates
+        let embeddings = proj2(gelu(proj1(acousticStates)))
+        return (embeddings, acousticStates)
     }
 }

@@ -127,6 +127,8 @@ Eager STT respects the veto: a mid-sentence pause no longer produces an early pa
 
 The call runs synchronously on the audio thread inside `pushAudio(_:)`, once per pause — a few milliseconds for Smart Turn on Apple Silicon; call `prewarm()` after loading so the first pause does not pay for graph compilation. A classifier that throws counts as "turn complete" (the bridge returns 1.0 and logs the error), so a failing model never stalls the conversation. The pipeline events do not carry the probability; wrap the provider if you want to log it.
 
+[ISSEN-EOT](../inference/issen-eot.md) provides Core ML and MLX turn completion through the same hook. Feed audio from a worker queue when using ISSEN-EOT with the pipeline.
+
 ### TTS Blocking
 
 TTS synthesis blocks the worker thread via the synthesize callback. The TTS bridge calls back into Swift to run the TTS model, and audio chunks are fed to the audio player as they are generated. The worker thread does not proceed to the next utterance until TTS playback completes. Concurrent TTS is not supported — it would cause interleaved audio from multiple utterances.
