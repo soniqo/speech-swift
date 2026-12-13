@@ -112,7 +112,7 @@ public enum SlaneyMel {
     }
 
     /// Slaney-normalised mel filterbank, row-major `(n_mels, n_fft/2 + 1)`.
-    private static func mlFilterbankSlaney(
+    package static func mlFilterbankSlaney(
         sr: Int, nFft: Int, nMels: Int, fmin: Float, fmax: Float
     ) -> [Float] {
         let nBins = nFft / 2 + 1

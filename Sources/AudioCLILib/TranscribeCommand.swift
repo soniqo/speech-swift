@@ -8,6 +8,7 @@ import Qwen3ASR
 import Qwen3ASRRuntime
 import ParakeetASR
 import NemotronStreamingASR
+import NemotronTranscribeASR
 import OmnilingualASR
 import WhisperASR
 import VoxtralASR
@@ -24,7 +25,7 @@ public struct TranscribeCommand: ParsableCommand {
     @Argument(help: "Audio file to transcribe (WAV, any sample rate)")
     public var audioFile: String
 
-    @Option(name: .long, help: "ASR engine: qwen3 (default), cohere, kyutai, voxtral, moss, parakeet, nemotron, omnilingual, whisper, qwen3-coreml, or qwen3-coreml-full")
+    @Option(name: .long, help: "ASR engine: qwen3 (default), cohere, kyutai, voxtral, moss, parakeet, nemotron, nemotron-transcribe, omnilingual, whisper, qwen3-coreml, or qwen3-coreml-full")
     public var engine: String = "qwen3"
 
     @Option(name: .long, help: "[omnilingual] Window size in seconds: 5 or 10 (default 10) — CoreML backend only")
@@ -73,7 +74,7 @@ public struct TranscribeCommand: ParsableCommand {
     public func validate() throws {
         let eng = engine.lowercased()
         let supportedEngines = [
-            "qwen3", "cohere", "kyutai", "voxtral", "moss", "parakeet", "nemotron",
+            "qwen3", "cohere", "kyutai", "voxtral", "moss", "parakeet", "nemotron", "nemotron-transcribe",
             "omnilingual", "whisper", "qwen3-coreml", "qwen3-coreml-full",
         ]
         guard supportedEngines.contains(eng) else {
@@ -85,7 +86,7 @@ public struct TranscribeCommand: ParsableCommand {
                 throw ValidationError("--mlx-cache-limit-mb requires --engine kyutai and a nonnegative value that fits in bytes")
             }
         }
-        if ["cohere", "voxtral"].contains(eng), stream {
+        if ["cohere", "voxtral", "nemotron-transcribe"].contains(eng), stream {
             throw ValidationError("--stream is not supported by the \(eng) engine")
         }
         if eng == "parakeet" {
@@ -151,6 +152,8 @@ public struct TranscribeCommand: ParsableCommand {
             try runParakeetTranscription()
         case "nemotron":
             try runNemotronTranscription()
+        case "nemotron-transcribe":
+            try runNemotronOfflineTranscription()
         case "omnilingual":
             try runOmnilingualTranscription()
         case "whisper":
@@ -579,6 +582,41 @@ public struct TranscribeCommand: ParsableCommand {
                 print("Result: \(result)")
                 print(String(format: "  Time: %.2fs, RTF: %.3f (warmup: %.2fs)", elapsed, rtf, warmupTime))
             }
+        }
+    }
+
+    private func runNemotronOfflineTranscription() throws {
+        try runAsync {
+            print("Loading audio: \(audioFile)")
+            let audio = try AudioFileLoader.load(
+                url: URL(fileURLWithPath: audioFile), targetSampleRate: 16_000)
+            let duration = Double(audio.count) / 16_000
+            print("  Loaded \(audio.count) samples (\(String(format: "%.2f", duration))s)")
+
+            let value = model.lowercased()
+            let source = ["0.6b", "default", "nvfp4"].contains(value)
+                ? NemotronTranscribeModel.defaultModelId : model
+            let path = (source as NSString).expandingTildeInPath
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            let isLocal = FileManager.default.fileExists(atPath: path)
+                || path.hasPrefix("/") || path.hasPrefix(".")
+
+            print("Loading Nemotron 3.5 Transcribe model: \(isLocal ? directory.path : source)")
+            let recognizer: NemotronTranscribeModel
+            if isLocal {
+                recognizer = try await NemotronTranscribeModel.load(from: directory)
+            } else {
+                recognizer = try await NemotronTranscribeModel.fromPretrained(
+                    modelId: source, progressHandler: { reportProgress($0, "Downloading") })
+            }
+
+            print("Transcribing...")
+            let started = CFAbsoluteTimeGetCurrent()
+            let text = try recognizer.transcribeText(
+                audio: audio, sampleRate: 16_000, language: language, context: context)
+            let elapsed = CFAbsoluteTimeGetCurrent() - started
+            print("Result: \(text)")
+            print(String(format: "  Time: %.2fs, RTF: %.3f", elapsed, elapsed / duration))
         }
     }
 
