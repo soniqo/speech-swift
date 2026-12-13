@@ -202,6 +202,7 @@ let package = Package(
             name: "MADLADTranslation",
             targets: ["MADLADTranslation"]
         ),
+        .library(name: "RivaTranslation", targets: ["RivaTranslation"]),
         .library(
             name: "SpeechUI",
             targets: ["SpeechUI"]
@@ -870,6 +871,18 @@ let package = Package(
             ]
         ),
         .target(
+            name: "RivaTranslation",
+            dependencies: [
+                "AudioCommon",
+                "MLXCommon",
+                "SpeechRuntime",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .target(
             name: "SpeechUI",
             dependencies: []
         ),
@@ -1450,6 +1463,14 @@ let package = Package(
             dependencies: [
                 "MADLADTranslation",
                 "AudioCommon",
+            ]
+        ),
+        .testTarget(
+            name: "RivaTranslationTests",
+            dependencies: [
+                "RivaTranslation",
+                "AudioCommon",
+                .product(name: "MLX", package: "mlx-swift"),
             ]
         ),
         .testTarget(
