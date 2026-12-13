@@ -476,12 +476,14 @@ private class NemotronHMoEGate: Module {
 private class NemotronHSwitchMLP: Module {
     @ModuleInfo(key: "fc1") var fc1: SwitchLinear
     @ModuleInfo(key: "fc2") var fc2: SwitchLinear
+    @ParameterInfo(key: "fc1_scale") var fc1Scale: MLXArray?
+    @ParameterInfo(key: "fc2_scale") var fc2Scale: MLXArray?
 
     let inputDims: Int
     let hiddenDims: Int
     let numExperts: Int
 
-    init(inputDims: Int, hiddenDims: Int, numExperts: Int) {
+    init(inputDims: Int, hiddenDims: Int, numExperts: Int, nvfp4Experts: Bool) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
@@ -490,6 +492,10 @@ private class NemotronHSwitchMLP: Module {
             inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: false)
         self._fc2.wrappedValue = SwitchLinear(
             inputDims: hiddenDims, outputDims: inputDims, numExperts: numExperts, bias: false)
+        if nvfp4Experts {
+            _fc1Scale.wrappedValue = MLXArray.ones([numExperts])
+            _fc2Scale.wrappedValue = MLXArray.ones([numExperts])
+        }
 
         super.init()
     }
@@ -506,15 +512,25 @@ private class NemotronHSwitchMLP: Module {
             (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
         }
 
-        var y = fc1(x, idx, sortedIndices: doSort)
+        var y = project(fc1, input: x, experts: idx, sorted: doSort, scale: fc1Scale)
         y = relu2(y)
-        y = fc2(y, idx, sortedIndices: doSort)
+        y = project(fc2, input: y, experts: idx, sorted: doSort, scale: fc2Scale)
 
         if doSort {
             y = scatterUnsort(x: y, invOrder: inverseOrder, shape: indices.shape)
         }
 
         return MLX.squeezed(y, axis: -2)
+    }
+
+    private func project(
+        _ layer: SwitchLinear, input: MLXArray, experts: MLXArray, sorted: Bool,
+        scale: MLXArray?
+    ) -> MLXArray {
+        guard let scale else { return layer(input, experts, sortedIndices: sorted) }
+        let output = layer(input.asType(.float32), experts, sortedIndices: sorted)
+        let factor = scale[experts].expandedDimensions(axes: [-1, -2])
+        return (output * factor).asType(input.dtype)
     }
 }
 
@@ -528,7 +544,7 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
     @ModuleInfo(key: "switch_mlp") var switchMLP: NemotronHSwitchMLP
     @ModuleInfo(key: "shared_experts") var sharedExperts: NemotronHMLP?
 
-    init(_ args: NemotronHConfiguration) {
+    init(_ args: NemotronHConfiguration, nvfp4Experts: Bool) {
         self.numExpertsPerTok = args.numExpertsPerTok
         self.hasSharedExperts = args.nSharedExperts != nil && args.nSharedExperts! > 0
 
@@ -536,7 +552,8 @@ private class NemotronHMoE: Module, UnaryLayer, NemotronHMixer {
         self._switchMLP.wrappedValue = NemotronHSwitchMLP(
             inputDims: args.hiddenSize,
             hiddenDims: args.moeIntermediateSize,
-            numExperts: args.nRoutedExperts
+            numExperts: args.nRoutedExperts,
+            nvfp4Experts: nvfp4Experts
         )
 
         if hasSharedExperts {
@@ -583,7 +600,7 @@ private class NemotronHBlock: Module {
     // This pattern is used by Jamba for feedForward: Module
     @ModuleInfo(key: "mixer") var mixer: Module
 
-    init(_ args: NemotronHConfiguration, blockType: Character) {
+    init(_ args: NemotronHConfiguration, blockType: Character, nvfp4Experts: Bool) {
         self.blockType = NemotronHBlockType(from: blockType)
 
         self._norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.layerNormEpsilon)
@@ -597,7 +614,7 @@ private class NemotronHBlock: Module {
         case .mlp:
             _mixer.wrappedValue = NemotronHMLP(args)
         case .moe:
-            _mixer.wrappedValue = NemotronHMoE(args)
+            _mixer.wrappedValue = NemotronHMoE(args, nvfp4Experts: nvfp4Experts)
         }
 
         super.init()
@@ -634,7 +651,7 @@ private class NemotronHBackbone: Module {
     let firstAttentionCacheIndex: Int?
     let firstMambaCacheIndex: Int?
 
-    init(_ args: NemotronHConfiguration) {
+    init(_ args: NemotronHConfiguration, nvfp4Experts: Bool) {
         self.args = args
         precondition(args.vocabSize > 0)
 
@@ -642,7 +659,9 @@ private class NemotronHBackbone: Module {
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
 
         let pattern = Array(args.hybridOverridePattern)
-        self._layers.wrappedValue = pattern.map { NemotronHBlock(args, blockType: $0) }
+        self._layers.wrappedValue = pattern.map {
+            NemotronHBlock(args, blockType: $0, nvfp4Experts: nvfp4Experts)
+        }
 
         self._normF.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.layerNormEpsilon)
 
@@ -744,7 +763,11 @@ public final class VoiceChatNemotronHModel: Module, LLMModel, KVCacheDimensionPr
         backbone.layers
     }
 
-    public init(_ args: NemotronHConfiguration) {
+    public convenience init(_ args: NemotronHConfiguration) {
+        self.init(args, nvfp4Experts: false)
+    }
+
+    package init(_ args: NemotronHConfiguration, nvfp4Experts: Bool) {
         self.configuration = args
         self.vocabularySize = args.vocabSize
 
@@ -758,7 +781,7 @@ public final class VoiceChatNemotronHModel: Module, LLMModel, KVCacheDimensionPr
             return nil
         }
 
-        self._backbone.wrappedValue = NemotronHBackbone(args)
+        self._backbone.wrappedValue = NemotronHBackbone(args, nvfp4Experts: nvfp4Experts)
 
         if !args.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
@@ -782,7 +805,7 @@ public final class VoiceChatNemotronHModel: Module, LLMModel, KVCacheDimensionPr
     /// Prefill fused VoiceChat conditioning without materializing a
     /// sequence-wide vocabulary projection. The live step still uses `call`
     /// because it needs text logits for the newest frame.
-    func callBackbone(
+    package func callBackbone(
         embeddings: MLXArray,
         cache: [KVCache]?
     ) -> MLXArray {
@@ -794,7 +817,7 @@ public final class VoiceChatNemotronHModel: Module, LLMModel, KVCacheDimensionPr
         backbone.embeddings(tokenIDs)
     }
 
-    private func project(_ hidden: MLXArray) -> MLXArray {
+    package func project(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }
