@@ -19,6 +19,10 @@ try await runtime.unload()
 hints require the MLX adapter. The native hybrid encoder/decoder API remains
 available independently.
 
+[`RivaTranslation`](riva-translation.md) uses the same `InferenceGate` to
+serialize on-device text translation for each loaded model. Its Swift API loads
+an MLX bundle from the model cache or a local directory.
+
 ## Ownership
 
 `ModelRuntime` loads lazily, keeps one model, and serializes its operations.
