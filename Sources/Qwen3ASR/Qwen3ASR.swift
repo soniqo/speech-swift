@@ -25,6 +25,11 @@ public struct Qwen3DecodingOptions: Sendable {
     /// Context hint prepended to the decoder prompt.
     public var context: String?
 
+    /// Saved decoder state for the start of `context`, from
+    /// `Qwen3ASRModel.makeContextPrefix(_:)`. `context` must still hold the
+    /// full text. The batched greedy decoder ignores this.
+    public var contextPrefix: Qwen3ContextPrefix?
+
     /// HuggingFace-style repetition penalty. Divides the logits of tokens
     /// already generated this chunk by this factor before `argMax`.
     /// `1.0` disables; `1.1`–`1.3` is the common tuning range.
@@ -61,7 +66,8 @@ public struct Qwen3DecodingOptions: Sendable {
         noRepeatNgramSize: Int = 0,
         temperature: Float = 0.0,
         longInputThresholdSeconds: Double = 15.0,
-        longInputNoRepeatNgramSize: Int = 3
+        longInputNoRepeatNgramSize: Int = 3,
+        contextPrefix: Qwen3ContextPrefix? = nil
     ) {
         self.maxTokens = maxTokens
         self.language = language
@@ -71,6 +77,7 @@ public struct Qwen3DecodingOptions: Sendable {
         self.temperature = temperature
         self.longInputThresholdSeconds = longInputThresholdSeconds
         self.longInputNoRepeatNgramSize = longInputNoRepeatNgramSize
+        self.contextPrefix = contextPrefix
     }
 
     /// Length-gated auto-escalation. Returns a copy with
@@ -137,7 +144,7 @@ public class Qwen3ASRModel {
     public var textDecoder: QuantizedTextModel?
 
     /// Tokenizer for decoding output tokens
-    private var tokenizer: Qwen3Tokenizer?
+    private(set) var tokenizer: Qwen3Tokenizer?
 
     /// Text decoder config
     public let textConfig: TextDecoderConfig
@@ -516,6 +523,13 @@ public class Qwen3ASRModel {
 
         // Initialize KV cache
         var cache: [(MLXArray, MLXArray)]? = nil
+        if let reused = decodingOptions.contextPrefix?.reusableState(
+            textBeforeAudio: inputIds[..<audioStartIndex], tokenCountWithAudio: inputEmbeds.dim(1),
+            decoder: textDecoder)
+        {
+            cache = reused.layerCaches
+            inputEmbeds = inputEmbeds[0..., reused.tokenCount..., 0...]
+        }
 
         // First pass: process the full input embeddings
         try checkCancellation()

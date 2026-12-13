@@ -75,6 +75,7 @@ struct that exposes the HuggingFace-style decoding knobs:
 | `maxTokens` | `448` | Cap on decoder output per chunk. |
 | `language` | `nil` | Hint; `nil` → auto-detect. |
 | `context` | `nil` | Prefix prepended to the decoder prompt. |
+| `contextPrefix` | `nil` | Saved decoder state for the start of `context`; see [Reusing a long context](#reusing-a-long-context). |
 | `repetitionPenalty` | `1.0` | HF divisor; `1.1`–`1.3` typical. Positive logits divide, negative logits multiply — matches the HF sign-aware branch so the penalty always reduces the probability of the already-generated token. |
 | `noRepeatNgramSize` | `0` | Masks tokens that would form a repeated n-gram of this size. `0` disables. |
 | `temperature` | `0.0` | `0` = greedy (argmax). `> 0` = sample via Gumbel-max (`argmax(logits/T + Gumbel(0,1)) ~ softmax(logits/T)`). |
@@ -97,6 +98,36 @@ let text = model.transcribe(
 
 The legacy overload `transcribe(audio:sampleRate:language:maxTokens:context:)`
 remains available and forwards into the new path with default options.
+
+### Reusing a long context
+
+Every `transcribe` call reads `context` again before it reaches the audio. When
+many calls share a long context, such as a vocabulary list, read it once:
+
+```swift
+let vocabulary = terms.joined(separator: "\n")
+let prefix = model.makeContextPrefix(vocabulary)
+
+let text = model.transcribe(
+    audio: samples,
+    sampleRate: 16000,
+    options: Qwen3DecodingOptions(
+        context: vocabulary + "\n" + previousText,
+        contextPrefix: prefix
+    )
+)
+```
+
+`context` must still hold the full text. The call reuses the leading tokens it
+shares with the prefix and computes the rest, so put the part that changes last.
+A prefix that does not match, or that another model built, is ignored.
+
+Very short contexts are not reused, because MLX rounds differently on inputs under
+33 tokens and that can change the transcript. `makeContextPrefix` returns `nil` for
+them, which is safe to pass on.
+
+The prefix stays in memory until the caller releases it; `byteCount` reports how
+much. The batched greedy decoder does not use it.
 
 ## Batched Chunk Decode
 
