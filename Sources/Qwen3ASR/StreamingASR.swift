@@ -132,7 +132,7 @@ public class StreamingASR {
                                 if !trimmed.isEmpty {
                                     continuation.yield(TranscriptionSegment(
                                         text: trimmed,
-                                        startTime: segment.startTime,
+                                        startTime: Float(startSample) / 16000,
                                         endTime: segment.endTime,
                                         isFinal: true,
                                         segmentIndex: segmentIndex))
@@ -249,7 +249,7 @@ public class StreamingASR {
                         if !trimmed.isEmpty {
                             continuation.yield(TranscriptionSegment(
                                 text: trimmed,
-                                startTime: segment.startTime,
+                                startTime: Float(startSample) / 16000,
                                 endTime: segment.endTime,
                                 isFinal: true,
                                 segmentIndex: segmentIndex))

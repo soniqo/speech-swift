@@ -223,6 +223,12 @@ final class StreamingASRTests: XCTestCase {
                 "Segment timestamps must not be inverted: \(segment.startTime) -> \(segment.endTime)")
         }
 
+        for (earlier, later) in zip(finals, finals.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(
+                later.startTime + 1.0 / 16000, earlier.endTime,
+                "Final timestamps overlap after a forced split")
+        }
+
         // Verify segment indices are sequential
         for (i, segment) in finals.enumerated() {
             XCTAssertEqual(segment.segmentIndex, i, "Segment indices should be sequential")
