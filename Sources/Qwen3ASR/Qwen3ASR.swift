@@ -38,6 +38,9 @@ public struct Qwen3DecodingOptions: Sendable {
     /// Gumbel-max. Higher = more random.
     public var temperature: Float = 0.0
 
+    /// Prefer these phrases during MLX decoding. A nil or empty set has no effect.
+    public var hotwords: HotwordSet?
+
     /// Adaptive decoding threshold. When the input audio is longer than this
     /// many seconds AND the caller has left `noRepeatNgramSize` at 0 (the
     /// default greedy path), the public `transcribe(...)` entry points
@@ -57,6 +60,7 @@ public struct Qwen3DecodingOptions: Sendable {
         maxTokens: Int = 448,
         language: String? = nil,
         context: String? = nil,
+        hotwords: HotwordSet? = nil,
         repetitionPenalty: Float = 1.0,
         noRepeatNgramSize: Int = 0,
         temperature: Float = 0.0,
@@ -66,6 +70,7 @@ public struct Qwen3DecodingOptions: Sendable {
         self.maxTokens = maxTokens
         self.language = language
         self.context = context
+        self.hotwords = hotwords
         self.repetitionPenalty = repetitionPenalty
         self.noRepeatNgramSize = noRepeatNgramSize
         self.temperature = temperature
@@ -549,6 +554,7 @@ public class Qwen3ASRModel {
                 cache: cache!,
                 maxTokens: maxTokens,
                 options: decodingOptions,
+                hotwordCursor: tokenizer.flatMap { decodingOptions.hotwords?.makeCursor(tokenizer: $0) },
                 checkCancellation: checkCancellation
             )
         }
@@ -568,13 +574,14 @@ public class Qwen3ASRModel {
     }
 
     /// Greedy with default options: temperature 0, no repetition penalty,
-    /// no n-gram blocking. The double-buffered asyncEval loop only kicks
+    /// no n-gram blocking or hotwords. The double-buffered asyncEval loop only kicks
     /// in for this configuration so we can guarantee bit-identical token
     /// sequences vs. the legacy `argMax(...).item()` decoder.
     static func isGreedyFastPath(_ options: Qwen3DecodingOptions) -> Bool {
         return options.repetitionPenalty == 1.0
             && options.noRepeatNgramSize == 0
             && options.temperature == 0.0
+            && (options.hotwords?.phrases.isEmpty ?? true)
     }
 
     static func resolveBatchDecodingOptions(
@@ -1046,11 +1053,13 @@ public class Qwen3ASRModel {
         cache initialCache: [(MLXArray, MLXArray)],
         maxTokens: Int,
         options: Qwen3DecodingOptions,
+        hotwordCursor: HotwordTrie.Cursor? = nil,
         checkCancellation: () throws -> Void
     ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
         guard maxTokens > 0 else { return generatedTokens }
         var cache: [(MLXArray, MLXArray)]? = initialCache
+        var cursor = hotwordCursor
 
         // Cooperative cancellation: one checkpoint before each token's
         // decoder work — here for token 0 (this pick forces the prefill),
@@ -1060,7 +1069,8 @@ public class Qwen3ASRModel {
         var nextToken = Self.pickNextToken(
             logits: initialLogits,
             generatedSoFar: generatedTokens,
-            options: options
+            options: options,
+            hotwordCursor: cursor
         )
         generatedTokens.append(nextToken)
 
@@ -1076,10 +1086,12 @@ public class Qwen3ASRModel {
 
             let lastHiddenNext = hiddenStates[0..., (-1)..., .ellipsis]
             let logits = textDecoder.embedTokens.asLinear(lastHiddenNext)
+            cursor?.advance(token: Int(nextToken))
             nextToken = Self.pickNextToken(
                 logits: logits,
                 generatedSoFar: generatedTokens,
-                options: options
+                options: options,
+                hotwordCursor: cursor
             )
             generatedTokens.append(nextToken)
         }
@@ -1089,7 +1101,7 @@ public class Qwen3ASRModel {
     // MARK: - Decoder knobs
 
     /// Pick the next token from a logits tensor, applying repetition
-    /// penalty, no-repeat n-gram masking, and optional temperature sampling.
+    /// penalty, phrase bias, no-repeat n-gram masking, and optional temperature sampling.
     ///
     /// With default options (repetition=1.0, noRepeat=0, temperature=0) the
     /// result is the same `argMax` the decoder used pre-refactor.
@@ -1103,12 +1115,11 @@ public class Qwen3ASRModel {
     static func pickNextToken(
         logits: MLXArray,
         generatedSoFar: [Int32],
-        options: Qwen3DecodingOptions
+        options: Qwen3DecodingOptions,
+        hotwordCursor: HotwordTrie.Cursor? = nil
     ) -> Int32 {
         // Fast path — pure greedy, no modifications.
-        if options.repetitionPenalty == 1.0,
-           options.noRepeatNgramSize == 0,
-           options.temperature == 0 {
+        if hotwordCursor == nil && isGreedyFastPath(options) {
             return argMax(logits, axis: -1).squeezed().item(Int32.self)
         }
 
@@ -1132,6 +1143,9 @@ public class Qwen3ASRModel {
                 scores[idx] = v > 0 ? v / penalty : v * penalty
             }
         }
+
+        // Apply each phrase bonus before masking so a banned token stays banned.
+        hotwordCursor?.apply(to: &scores)
 
         // No-repeat-ngram: any next token whose emission would form a
         // repeated n-gram of size N gets pushed to -infinity.
