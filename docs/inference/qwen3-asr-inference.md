@@ -94,6 +94,29 @@ Use `Qwen3DecodingOptions(hotwords: places)` with the options-based,
 cancellation-aware, or batch APIs. Hotwords require per-token synchronization
 and can make decoding slower.
 
+### Command line
+
+Use `speech transcribe` with the default Qwen3 MLX engine and without
+`--stream`. Pass a comma-separated list, a UTF-8 file, or both. You can also
+use `--context` to supply a separate prompt.
+
+```bash
+speech transcribe recording.wav --hotwords "New York,New York City,York Times"
+speech transcribe recording.wav --hotwords-file vocabulary.txt
+```
+
+In `vocabulary.txt`, put one phrase on each line. A score is optional.
+
+```text
+New York
+New York City:2.5
+York Times
+```
+
+Blank lines are skipped. The last colon on a line introduces a positive,
+finite score. For a phrase containing a colon, include an explicit score.
+Inline phrases and file entries without a score use the default of 2.
+
 ## Decoder Options
 
 `transcribe(audio:sampleRate:options:)` accepts a `Qwen3DecodingOptions`
