@@ -65,6 +65,35 @@ The exact transform corrects the previous 512-point zero-padding and power-scali
 - **Greedy fast path** (default options): decode loop is double-buffered via `MLX.asyncEval` — step N+1's forward pass is queued *before* step N's token syncs to CPU, so host-side EOS check and append overlap with GPU work. Bit-identical to the legacy loop (snapshot-tested); ~5 % faster on long-form audio (1.7B-8bit, 71 s clip)
 - **Batched greedy decode** (`transcribeBatch` / `audio transcribe-batch --batch-size N`): the default batch path keeps per-row decoder forwards serial for correctness, but syncs the whole `[B, 1]` token tensor once per decode step instead of doing B scalar `.item()` calls. On repeated 10s chunks with the 0.6B 4-bit model, batch size 6 improved aggregate inference time from 3.95s to 3.55s for 24 chunks (+11.3%). The true `[B,1,H]` MLX decoder forward remains gated behind `QWEN3_ASR_EXPERIMENTAL_BATCH_DECODE=1` until row-level bit-exactness is resolved.
 
+## Favoring overlapping phrases
+
+To favor names and domain terms in the Swift MLX API, create a `HotwordSet`
+once and pass it to each transcription.
+
+```swift
+let places = HotwordSet(phrases: [
+    .init("New York", score: 2),
+    .init("New York City", score: 1.5),
+    .init("York Times", score: 2)
+])
+let text = model.transcribe(audio: samples, sampleRate: 16000, hotwords: places)
+```
+
+After “New York”, the decoder can stop, continue with “City”, or follow the
+overlapping “York Times” match. A match never forces another word. When several
+phrases favor the same token, only the largest bonus applies. Scores default
+to 2 and are added to token logits before n-gram masking and sampling. Large
+bonuses can introduce words that were never spoken.
+
+Matching is case-sensitive and starts fresh for each transcript. The set caches
+tokenizations with and without a leading space. Empty phrases, invalid scores
+(nonpositive or nonfinite), and phrases the tokenizer cannot encode faithfully
+are ignored. A nil or empty set preserves the default decoding path.
+
+Use `Qwen3DecodingOptions(hotwords: places)` with the options-based,
+cancellation-aware, or batch APIs. Hotwords require per-token synchronization
+and can make decoding slower.
+
 ## Decoder Options
 
 `transcribe(audio:sampleRate:options:)` accepts a `Qwen3DecodingOptions`
@@ -72,6 +101,7 @@ struct that exposes the HuggingFace-style decoding knobs:
 
 | Field | Default | Notes |
 |---|---|---|
+| `hotwords` | `nil` | Reusable phrase bonuses for the MLX decoder. |
 | `maxTokens` | `448` | Cap on decoder output per chunk. |
 | `language` | `nil` | Hint; `nil` → auto-detect. |
 | `context` | `nil` | Prefix prepended to the decoder prompt. |
@@ -79,10 +109,9 @@ struct that exposes the HuggingFace-style decoding knobs:
 | `noRepeatNgramSize` | `0` | Masks tokens that would form a repeated n-gram of this size. `0` disables. |
 | `temperature` | `0.0` | `0` = greedy (argmax). `> 0` = sample via Gumbel-max (`argmax(logits/T + Gumbel(0,1)) ~ softmax(logits/T)`). |
 
-All defaults take the asyncEval greedy fast path described above; any
-non-default option falls back to a per-token-sync loop because the
-sampler pulls full logits to CPU and defeats the overlap. Output is
-byte-identical to the legacy loop in either mode.
+Short clips with default settings use the greedy fast path. For clips longer
+than 15 seconds, the default adaptive policy sets `noRepeatNgramSize` to 3
+and switches to the per-token loop. Hotwords also use that loop.
 
 The canonical defence against "percent percent percent..." loops on silence
 or ambiguous audio is `repetitionPenalty = 1.15`:
@@ -116,14 +145,13 @@ By default this API preserves the same per-chunk greedy semantics as
 `transcribe(audio:)`, while sharing one CPU token synchronization across the
 batch at each decode step.
 
-Non-greedy decoding options always fall back to serial per-chunk
-`transcribe(audio:)` calls because repetition penalty, n-gram masking, and
-temperature sampling each need CPU-side logits at every decode step that the
-batched path doesn't surface. "Non-greedy" means any of:
+The batch API decodes each chunk separately when any of these options
+requires access to the logits on the CPU at every step:
 
 - `repetitionPenalty != 1.0`
 - `noRepeatNgramSize > 0`
 - `temperature > 0.0`
+- A nonempty hotword set
 
 The gate is `Qwen3ASRModel.isGreedyFastPath`, locked in by unit tests in
 `Tests/Qwen3ASRTests/Qwen3ASRBatchedDecodeTests.swift` (one per non-greedy
