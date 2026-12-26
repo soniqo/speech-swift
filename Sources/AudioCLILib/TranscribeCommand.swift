@@ -60,6 +60,12 @@ public struct TranscribeCommand: ParsableCommand {
     @Option(name: .long, help: "Context string to bias recognition (e.g., 'Project: Foo, participants: Alice, Bob'). Improves proper-noun accuracy.")
     public var context: String?
 
+    @Option(name: .long, help: "Prefer these comma-separated phrases during Qwen3 MLX transcription.")
+    public var hotwords: String?
+
+    @Option(name: .long, help: "Read one phrase per line from a UTF-8 file. Add :score to set a positive weight.")
+    public var hotwordsFile: String?
+
     @Flag(name: .long, help: "Enable streaming transcription (native stream for Kyutai; VAD for Qwen3)")
     public var stream: Bool = false
 
@@ -80,6 +86,9 @@ public struct TranscribeCommand: ParsableCommand {
         guard supportedEngines.contains(eng) else {
             throw ValidationError(
                 "--engine must be one of: \(supportedEngines.joined(separator: ", "))")
+        }
+        if (hotwords != nil || hotwordsFile != nil) && (eng != "qwen3" || stream) {
+            throw ValidationError("Hotwords require --engine qwen3 without --stream.")
         }
         if let limit = mlxCacheLimitMB {
             guard eng == "kyutai", (0...(Int.max / (1024 * 1024))).contains(limit) else {
@@ -373,7 +382,38 @@ public struct TranscribeCommand: ParsableCommand {
         }
     }
 
+    func loadHotwords() throws -> HotwordSet? {
+        guard hotwords != nil || hotwordsFile != nil else { return nil }
+        var phrases = (hotwords ?? "").split(separator: ",").map { HotwordSet.Phrase(String($0)) }
+        if let path = hotwordsFile {
+            let url = URL(fileURLWithPath: path)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+                throw ValidationError("Cannot read hotwords as UTF-8 from \(path).")
+            }
+            let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            for (index, line) in lines.enumerated() {
+                let entry = line.trimmingCharacters(in: .whitespaces)
+                guard !entry.isEmpty else { continue }
+                guard let colon = entry.lastIndex(of: ":") else {
+                    phrases.append(.init(entry))
+                    continue
+                }
+                let phrase = entry[..<colon].trimmingCharacters(in: .whitespaces)
+                let weight = entry[entry.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                guard !phrase.isEmpty, let score = Float(weight), score.isFinite, score > 0 else {
+                    throw ValidationError(
+                        "Expected a phrase with an optional positive score on line \(index + 1) of \(path).")
+                }
+                phrases.append(.init(phrase, score: score))
+            }
+        }
+        let set = HotwordSet(phrases: phrases)
+        guard !set.phrases.isEmpty else { throw ValidationError("Provide at least one hotword.") }
+        return set
+    }
+
     private func runBatchTranscription() throws {
+        let words = try loadHotwords()
         try runAsync {
             let modelId = resolveASRModelId(model)
             let detectedSize = ASRModelSize.detect(from: modelId)
@@ -391,7 +431,8 @@ public struct TranscribeCommand: ParsableCommand {
 
             print("Transcribing...")
             let startTime = CFAbsoluteTimeGetCurrent()
-            let result = try await runtime.transcribe(audio: audio, sampleRate: 24000, language: language, context: context)
+            let result = try await runtime.transcribe(
+                audio: audio, sampleRate: 24000, language: language, context: context, hotwords: words)
             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
             let duration = Float(audio.count) / 24000.0
             let rtf = elapsed / Double(duration)
