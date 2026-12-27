@@ -43,6 +43,24 @@ export class SpeechCLIRuntime extends SpeechRuntime {
     return Boolean(this.pluginRoot && binary === join(this.pluginRoot, 'native', 'speech'));
   }
 
+  commandEnvironment(binary, spec, args) {
+    if (!this.isBundledCli(binary) || catalog.runtime_version !== '0.0.29'
+        || !this.system.release.startsWith('27.2.') || this.env.SPEECH_COREML_COMPUTE_UNITS) {
+      return this.env;
+    }
+    // The default Kokoro model aborts in MPSGraph during warm-up.
+    if (spec.command === 'kokoro'
+        && (args.model === undefined || args.model === spec.arguments.find((arg) => arg.key === 'model')?.default)) {
+      return { ...this.env, SPEECH_COREML_COMPUTE_UNITS: 'cpuOnly' };
+    }
+    // This release can drop words when the Parakeet joint network runs on the Neural Engine.
+    if ((spec.command === 'transcribe' || spec.command === 'transcribe-batch')
+        && String(args.engine).toLowerCase() === 'parakeet') {
+      return { ...this.env, SPEECH_COREML_COMPUTE_UNITS: 'cpuAndGPU' };
+    }
+    return this.env;
+  }
+
   async status() {
     let locked = false;
     try { await lstat(this.lockPath); locked = true; } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -148,16 +166,8 @@ export class SpeechCLIRuntime extends SpeechRuntime {
         preview = Buffer.concat([preview, chunk]).subarray(-PREVIEW_BYTES);
         callback(null, chunk);
       } });
-      // The bundled Kokoro model aborts in MPSGraph during warm-up on macOS 27.2.
-      // Limit the workaround to this child so other commands keep their own defaults.
-      let env = this.env;
-      if (command === 'kokoro' && this.isBundledCli(binary) && this.system.release.startsWith('27.2.')
-          && !env.SPEECH_COREML_COMPUTE_UNITS
-          && (args.model === undefined || args.model === spec.arguments.find((arg) => arg.key === 'model')?.default)) {
-        env = { ...env, SPEECH_COREML_COMPUTE_UNITS: 'cpuOnly' };
-      }
       child = spawn(binary, invocation.argv, {
-        cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+        cwd, env: this.commandEnvironment(binary, spec, args), detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       });
       exited = new Promise((ok) => {
         child.once('close', (code, signalName) => ok({ code, signal: signalName }));

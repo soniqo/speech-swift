@@ -124,7 +124,7 @@ test('executes fixed command without a shell and returns the real output and art
   await assert.rejects(() => access(runtime.lockPath));
 });
 
-test('only bundled default Kokoro uses CPU on macOS 27.2 and respects explicit compute settings', async (t) => {
+async function bundledFixture(t) {
   const { runtime, log, dir } = await fixture(t);
   const external = runtime.env.SPEECH_CLI_BINARY;
   await mkdir(join(dir, 'native'));
@@ -134,24 +134,48 @@ test('only bundled default Kokoro uses CPU on macOS 27.2 and respects explicit c
   delete runtime.env.SPEECH_COREML_COMPUTE_UNITS;
   runtime.system.release = '27.2.0';
 
-  async function computeUnits(command = 'kokoro', args = { text: 'Hello' }) {
+  async function computeUnits(command, args) {
     const result = await runtime.runCommand(command, args);
     assert.equal(result.exit_code, 0);
     return JSON.parse(await readFile(log)).computeUnits;
   }
-  assert.equal(await computeUnits(), 'cpuOnly');
+  return { runtime, external, computeUnits };
+}
+
+test('only bundled default Kokoro uses CPU on macOS 27.2 and respects explicit compute settings', async (t) => {
+  const { runtime, external, computeUnits } = await bundledFixture(t);
+  const kokoro = () => computeUnits('kokoro', { text: 'Hello' });
+  assert.equal(await kokoro(), 'cpuOnly');
   assert.equal(await computeUnits('kokoro', { text: 'Hi', model: 'aufklarer/Kokoro-82M-CoreML' }), 'cpuOnly');
   assert.equal(runtime.env.SPEECH_COREML_COMPUTE_UNITS, undefined);
   assert.equal(await computeUnits('kokoro', { text: 'Hallo', model: 'other/model' }), undefined);
   assert.equal(await computeUnits('transcribe', { audio_file: 'sample.wav' }), undefined);
   runtime.env.SPEECH_COREML_COMPUTE_UNITS = 'ane';
-  assert.equal(await computeUnits(), 'ane');
+  assert.equal(await kokoro(), 'ane');
   delete runtime.env.SPEECH_COREML_COMPUTE_UNITS;
   runtime.system.release = '27.3.0';
-  assert.equal(await computeUnits(), undefined);
+  assert.equal(await kokoro(), undefined);
   runtime.system.release = '27.2.0';
   runtime.env.SPEECH_CLI_BINARY = external;
-  assert.equal(await computeUnits(), undefined);
+  assert.equal(await kokoro(), undefined);
+});
+
+test('bundled Parakeet avoids the Neural Engine for single and batch transcription on macOS 27.2', async (t) => {
+  const { runtime, external, computeUnits } = await bundledFixture(t);
+  const single = () => computeUnits('transcribe', { audio_file: 'sample.wav', engine: 'parakeet' });
+  assert.equal(await single(), 'cpuAndGPU');
+  assert.equal(await computeUnits('transcribe-batch', { input_dir: 'samples', engine: 'Parakeet' }), 'cpuAndGPU');
+  assert.equal(runtime.env.SPEECH_COREML_COMPUTE_UNITS, undefined);
+  assert.equal(await computeUnits('transcribe', { audio_file: 'sample.wav', engine: 'whisper' }), undefined);
+  assert.equal(await computeUnits('transcribe-batch', { input_dir: 'samples' }), undefined);
+  runtime.env.SPEECH_COREML_COMPUTE_UNITS = 'cpuOnly';
+  assert.equal(await single(), 'cpuOnly');
+  delete runtime.env.SPEECH_COREML_COMPUTE_UNITS;
+  runtime.system.release = '27.1.0';
+  assert.equal(await single(), undefined);
+  runtime.system.release = '27.2.0';
+  runtime.env.SPEECH_CLI_BINARY = external;
+  assert.equal(await single(), undefined);
 });
 
 test('supports selected working directories and stdin', async (t) => {

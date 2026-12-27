@@ -66,10 +66,12 @@ CLI path.
 An external runtime upgrade does not automatically add tools to the frozen
 plugin catalogue.
 
-On macOS 27.2, the plugin runs the bundled default Kokoro model on the CPU
-to avoid a crash during Core ML warm-up. Synthesis may take longer. An explicit
-`SPEECH_COREML_COMPUTE_UNITS` setting takes precedence. Other models and
-external CLI installations keep their usual settings.
+On macOS 27.2, the plugin adjusts two defaults for the bundled 0.0.29 runtime.
+It runs the default Kokoro model on the CPU to avoid a crash during Core ML
+warm-up. Synthesis may take longer. For single-file and batch transcription
+with Parakeet, it uses CPU and GPU compute units to prevent dropped words.
+An explicit `SPEECH_COREML_COMPUTE_UNITS` setting takes precedence. Other
+models and external CLI installations keep their usual settings.
 
 The installer registers the extracted package in the personal local marketplace
 and preserves existing entries and backups. It rejects unsafe or ambiguous
@@ -182,8 +184,8 @@ npm run test:e2e
 
 Unit/protocol tests require no model downloads. The separately enabled
 E2ESpeechPluginCLI test uses real Kokoro and Parakeet weights and must run alone.
-The E2E check covers mirrored CLI commands, generating
-a known sentence, reading its audio resource, and verifying an ASR round trip.
+The E2E check generates a known sentence, reads its audio resource, and verifies
+every word in both the single-file and batch transcripts.
 Run model-heavy tests and benchmarks one at a time. Catalogue coverage is not
 an inference-quality certification for every model.
 

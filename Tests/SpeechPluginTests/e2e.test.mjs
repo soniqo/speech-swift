@@ -43,9 +43,21 @@ test('E2ESpeechPluginCLI: mirrored Kokoro and Parakeet commands run through the 
   }, undefined, { timeout: 300000, resetTimeoutOnProgress: true });
   assert.notEqual(transcript.isError, true, JSON.stringify(transcript.content));
   assert.equal(transcript.structuredContent.exit_code, 0);
-  assert.match(transcript.structuredContent.output.toLowerCase(), /quick brown fox/);
-  assert.match(transcript.structuredContent.output.toLowerCase(), /lazy dog/);
+  const expected = 'the quick brown fox jumps over the lazy dog';
+  const words = (text) => text.toLowerCase().replace(/[^a-z]+/g, ' ').trim();
+  const result = transcript.structuredContent.output.match(/^Result: (.+)$/m);
+  assert.ok(result, 'Expected a Parakeet transcript');
+  assert.equal(words(result[1]), expected);
+  const batch = await client.callTool({
+    name: 'speech_transcribe_batch', arguments: { cli: { input_dir: dirname(audio.path), engine: 'parakeet' } },
+  }, undefined, { timeout: 300000, resetTimeoutOnProgress: true });
+  assert.notEqual(batch.isError, true, JSON.stringify(batch.content));
+  assert.equal(batch.structuredContent.exit_code, 0);
+  const saved = batch.structuredContent.artifacts.find((item) => item.path.endsWith('/output.txt'));
+  assert.ok(saved?.uri, 'Expected the transcript for output.wav');
+  const text = await client.readResource({ uri: saved.uri });
+  assert.equal(words(Buffer.from(text.contents[0].blob, 'base64').toString('utf8')), expected);
   await assert.rejects(() => access(runtime.lockPath));
-  t.diagnostic(JSON.stringify({ cli_commands: ['kokoro', 'transcribe'], audio_path: audio.path,
+  t.diagnostic(JSON.stringify({ cli_commands: ['kokoro', 'transcribe', 'transcribe-batch'], audio_path: audio.path,
     transcript_matched: true, artifacts: generated.structuredContent.artifacts.length }));
 });
