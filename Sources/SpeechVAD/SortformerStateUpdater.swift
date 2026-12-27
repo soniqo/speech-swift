@@ -75,7 +75,7 @@ public struct SortformerStreamingState: Sendable {
 ///   2. Folds silence frames into a running mean (acoustic anchor).
 ///   3. Compresses the spkcache via log-score top-K so the most distinctive
 ///      frame per speaker survives, not the most recent one.
-struct SortformerStateUpdater {
+package struct SortformerStateUpdater {
     let config: SortformerConfig
     /// Nemotron 3 uses a trained silence anchor during cache compression;
     /// classic Sortformer estimates the anchor from observed quiet frames.
@@ -253,6 +253,20 @@ struct SortformerStateUpdater {
     }
 
     // MARK: - Spkcache compression
+
+    package static func compressSpeakerCache(
+        embeddings: [Float], probabilities: [Float], frameCount: Int,
+        silenceEmbedding: [Float], configuration: SortformerConfig
+    ) -> (embeddings: [Float], probabilities: [Float]) {
+        let updater = SortformerStateUpdater(
+            config: configuration, learnedSilenceEmbedding: silenceEmbedding)
+        var state = SortformerStreamingState(config: configuration)
+        state.spkcache = embeddings
+        state.spkcacheLength = frameCount
+        state.spkcachePreds = probabilities
+        updater.compressSpkcache(state: &state)
+        return (state.spkcache, state.spkcachePreds ?? probabilities)
+    }
 
     /// Compress spkcache from `state.spkcacheLength` rows down to
     /// `config.spkcacheLen` by keeping the most distinctive frame per speaker.

@@ -69,12 +69,20 @@ public final class Qwen3ASRRuntime: @unchecked Sendable {
         audio: [Float], sampleRate: Int = 16000, language: String? = nil,
         maxTokens: Int = 448, context: String? = nil
     ) async throws -> String {
+        try await transcribe(audio: audio, sampleRate: sampleRate, language: language,
+                             maxTokens: maxTokens, context: context, hotwords: nil)
+    }
+
+    package func transcribe(
+        audio: [Float], sampleRate: Int = 16000, language: String? = nil,
+        maxTokens: Int = 448, context: String? = nil, hotwords: HotwordSet?
+    ) async throws -> String {
         try Task.checkCancellation()
         guard sampleRate > 0, maxTokens > 0, audio.allSatisfy(\.isFinite) else {
             throw AudioModelError.invalidConfiguration(
                 model: descriptor.id, reason: "Audio must be finite and sample rate/token limit must be positive")
         }
-        if descriptor.backend == .coreML, context?.isEmpty == false {
+        if descriptor.backend == .coreML, context?.isEmpty == false || hotwords?.phrases.isEmpty == false {
             throw AudioModelError.invalidConfiguration(
                 model: descriptor.id, reason: "Context hints require the MLX backend")
         }
@@ -84,7 +92,8 @@ public final class Qwen3ASRRuntime: @unchecked Sendable {
             case .mlx(let model):
                 return try model.transcribeThrowing(
                     audio: audio, sampleRate: sampleRate,
-                    options: Qwen3DecodingOptions(maxTokens: maxTokens, language: language, context: context))
+                    options: Qwen3DecodingOptions(maxTokens: maxTokens, language: language,
+                                                  context: context, hotwords: hotwords))
             case .coreML(let model):
                 // CoreML scratch buffers are autoreleased. Bound their lifetime
                 // even when a caller runs many requests within one async task.

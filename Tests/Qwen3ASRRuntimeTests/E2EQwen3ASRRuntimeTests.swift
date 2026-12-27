@@ -7,6 +7,23 @@ import Qwen3ASRRuntime
 /// Real-weight parity for the optional ownership wrapper. Run in its own
 /// process after the no-download contract tests.
 final class E2EQwen3ASRRuntimeTests: XCTestCase {
+    func testMLXRuntimeAppliesHotwordsOnlyToRequestedCall() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let audio = try AudioFileLoader.load(
+            url: root.appendingPathComponent("Qwen3ASRTests/Resources/test_audio.wav"), targetSampleRate: 24000)
+        let clip = Array(audio.prefix(10 * 24000))
+        let runtime = Qwen3ASRRuntime(offlineMode: true)
+        let baseline = try await runtime.transcribe(audio: clip, sampleRate: 24000)
+        let words = HotwordSet(phrases: [.init("replacement"), .init("replacement Part", score: 12)])
+        let biased = try await runtime.transcribe(audio: clip, sampleRate: 24000, hotwords: words)
+        let next = try await runtime.transcribe(audio: clip, sampleRate: 24000)
+        try await runtime.unload()
+
+        XCTAssertTrue(baseline.contains("replacement part"), baseline)
+        XCTAssertTrue(biased.contains("replacement Part"), biased)
+        XCTAssertEqual(next, baseline)
+    }
+
     func testMLXRuntimeMatchesNativeTranscriptAndReloads() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let audio = try AudioFileLoader.load(

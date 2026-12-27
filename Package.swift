@@ -126,6 +126,10 @@ let package = Package(
             targets: ["NemotronStreamingASR"]
         ),
         .library(
+            name: "NemotronTranscribeASR",
+            targets: ["NemotronTranscribeASR"]
+        ),
+        .library(
             name: "VoiceChat",
             targets: ["VoiceChat"]
         ),
@@ -198,6 +202,7 @@ let package = Package(
             name: "MADLADTranslation",
             targets: ["MADLADTranslation"]
         ),
+        .library(name: "RivaTranslation", targets: ["RivaTranslation"]),
         .library(
             name: "SpeechUI",
             targets: ["SpeechUI"]
@@ -308,6 +313,7 @@ let package = Package(
                 "AudioCommon",
                 "MLXCommon",
                 "SpeechVAD",
+                .product(name: "Tokenizers", package: "swift-transformers"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift")
@@ -350,6 +356,7 @@ let package = Package(
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
                 .product(name: "MLXFFT", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
             ]
         ),
         .target(
@@ -659,6 +666,22 @@ let package = Package(
             ]
         ),
         .target(
+            name: "NemotronTranscribeASR",
+            dependencies: [
+                "AudioCommon",
+                "MLXCommon",
+                "SpeechVAD",
+                "VoiceChat",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFFT", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .target(
             name: "VibeVoiceTTS",
             dependencies: [
                 "AudioCommon",
@@ -848,6 +871,18 @@ let package = Package(
             ]
         ),
         .target(
+            name: "RivaTranslation",
+            dependencies: [
+                "AudioCommon",
+                "MLXCommon",
+                "SpeechRuntime",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .target(
             name: "SpeechUI",
             dependencies: []
         ),
@@ -908,6 +943,7 @@ let package = Package(
                 "ParakeetASR",
                 "ParakeetStreamingASR",
                 "NemotronStreamingASR",
+                "NemotronTranscribeASR",
                 "WhisperASR",
                 "MossTranscribe",
                 "VoiceChat",
@@ -1266,6 +1302,14 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "NemotronTranscribeASRTests",
+            dependencies: [
+                "NemotronTranscribeASR",
+                "AudioCommon",
+                .product(name: "MLX", package: "mlx-swift"),
+            ]
+        ),
+        .testTarget(
             name: "OmnilingualASRTests",
             dependencies: ["OmnilingualASR", "AudioCommon"],
             resources: [
@@ -1419,6 +1463,14 @@ let package = Package(
             dependencies: [
                 "MADLADTranslation",
                 "AudioCommon",
+            ]
+        ),
+        .testTarget(
+            name: "RivaTranslationTests",
+            dependencies: [
+                "RivaTranslation",
+                "AudioCommon",
+                .product(name: "MLX", package: "mlx-swift"),
             ]
         ),
         .testTarget(

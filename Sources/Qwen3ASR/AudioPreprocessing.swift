@@ -199,6 +199,13 @@ public class WhisperFeatureExtractor {
     /// - Parameter audio: Raw audio samples (Float array, mono, at sampleRate)
     /// - Returns: Mel spectrogram [mel_bins, time_frames]
     public func extractFeatures(_ audio: [Float]) -> MLXArray {
+        extractFeatures(audio, includeFinalFrameInNormalization: true)
+    }
+
+    func extractFeatures(
+        _ audio: [Float],
+        includeFinalFrameInNormalization: Bool
+    ) -> MLXArray {
         let nBins = nFFT / 2 + 1  // 201
 
         // Pad audio with reflect padding (like Whisper/librosa)
@@ -223,7 +230,8 @@ public class WhisperFeatureExtractor {
         }
 
         // Calculate number of frames
-        let nFrames = (paddedAudio.count - nFFT) / hopLength + 1
+        let trimmedFrames = (paddedAudio.count - nFFT) / hopLength
+        let nFrames = trimmedFrames + (includeFinalFrameInNormalization ? 1 : 0)
 
         let magnitude = powerSpectrum(paddedAudio, nFrames: nFrames)
 
@@ -271,7 +279,6 @@ public class WhisperFeatureExtractor {
         vDSP_vsmsa(melSpec, 1, &scale, &offset, &melSpec, 1, vDSP_Length(count))
 
         // CRITICAL: HuggingFace WhisperFeatureExtractor removes the last frame: log_spec[:, :-1]
-        let trimmedFrames = nFrames - 1
         let trimmedMelSpec = Array(melSpec.prefix(trimmedFrames * nMels))
 
         // Qwen3-ASR encoder handles arbitrary-length audio via windowed attention.
@@ -323,6 +330,12 @@ public class WhisperFeatureExtractor {
     /// All mel computation uses the same Accelerate/vDSP pipeline; only the final
     /// transpose is done with a pure-Swift loop instead of `MLXArray.transposed`.
     public func extractFeaturesRaw(_ audio: [Float]) -> MelFeatures {
+        extractFeaturesRaw(audio, includeFinalFrameInNormalization: true)
+    }
+
+    func extractFeaturesRaw(
+        _ audio: [Float], includeFinalFrameInNormalization: Bool
+    ) -> MelFeatures {
         let nBins = nFFT / 2 + 1  // 201
 
         // Pad audio with reflect padding (like Whisper/librosa)
@@ -347,7 +360,8 @@ public class WhisperFeatureExtractor {
         }
 
         // Calculate number of frames
-        let nFrames = (paddedAudio.count - nFFT) / hopLength + 1
+        let trimmedFrames = (paddedAudio.count - nFFT) / hopLength
+        let nFrames = trimmedFrames + (includeFinalFrameInNormalization ? 1 : 0)
 
         let magnitude = powerSpectrum(paddedAudio, nFrames: nFrames)
 
@@ -385,7 +399,6 @@ public class WhisperFeatureExtractor {
         vDSP_vsmsa(melSpec, 1, &scale, &offset, &melSpec, 1, vDSP_Length(count))
 
         // CRITICAL: HuggingFace WhisperFeatureExtractor removes the last frame
-        let trimmedFrames = nFrames - 1
         let trimmedMelSpec = Array(melSpec.prefix(trimmedFrames * nMels))
 
         let maxFrames = 1200 * sampleRate / hopLength  // 120000 frames

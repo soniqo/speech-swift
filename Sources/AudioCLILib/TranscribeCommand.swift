@@ -8,6 +8,7 @@ import Qwen3ASR
 import Qwen3ASRRuntime
 import ParakeetASR
 import NemotronStreamingASR
+import NemotronTranscribeASR
 import OmnilingualASR
 import WhisperASR
 import VoxtralASR
@@ -24,7 +25,7 @@ public struct TranscribeCommand: ParsableCommand {
     @Argument(help: "Audio file to transcribe (WAV, any sample rate)")
     public var audioFile: String
 
-    @Option(name: .long, help: "ASR engine: qwen3 (default), cohere, kyutai, voxtral, moss, parakeet, nemotron, omnilingual, whisper, qwen3-coreml, or qwen3-coreml-full")
+    @Option(name: .long, help: "ASR engine: qwen3 (default), cohere, kyutai, voxtral, moss, parakeet, nemotron, nemotron-transcribe, omnilingual, whisper, qwen3-coreml, or qwen3-coreml-full")
     public var engine: String = "qwen3"
 
     @Option(name: .long, help: "[omnilingual] Window size in seconds: 5 or 10 (default 10) — CoreML backend only")
@@ -59,6 +60,12 @@ public struct TranscribeCommand: ParsableCommand {
     @Option(name: .long, help: "Context string to bias recognition (e.g., 'Project: Foo, participants: Alice, Bob'). Improves proper-noun accuracy.")
     public var context: String?
 
+    @Option(name: .long, help: "Prefer these comma-separated phrases during Qwen3 MLX transcription.")
+    public var hotwords: String?
+
+    @Option(name: .long, help: "Read one phrase per line from a UTF-8 file. Add :score to set a positive weight.")
+    public var hotwordsFile: String?
+
     @Flag(name: .long, help: "Enable streaming transcription (native stream for Kyutai; VAD for Qwen3)")
     public var stream: Bool = false
 
@@ -73,19 +80,22 @@ public struct TranscribeCommand: ParsableCommand {
     public func validate() throws {
         let eng = engine.lowercased()
         let supportedEngines = [
-            "qwen3", "cohere", "kyutai", "voxtral", "moss", "parakeet", "nemotron",
+            "qwen3", "cohere", "kyutai", "voxtral", "moss", "parakeet", "nemotron", "nemotron-transcribe",
             "omnilingual", "whisper", "qwen3-coreml", "qwen3-coreml-full",
         ]
         guard supportedEngines.contains(eng) else {
             throw ValidationError(
                 "--engine must be one of: \(supportedEngines.joined(separator: ", "))")
         }
+        if (hotwords != nil || hotwordsFile != nil) && (eng != "qwen3" || stream) {
+            throw ValidationError("Hotwords require --engine qwen3 without --stream.")
+        }
         if let limit = mlxCacheLimitMB {
             guard eng == "kyutai", (0...(Int.max / (1024 * 1024))).contains(limit) else {
                 throw ValidationError("--mlx-cache-limit-mb requires --engine kyutai and a nonnegative value that fits in bytes")
             }
         }
-        if ["cohere", "voxtral"].contains(eng), stream {
+        if ["cohere", "voxtral", "nemotron-transcribe"].contains(eng), stream {
             throw ValidationError("--stream is not supported by the \(eng) engine")
         }
         if eng == "parakeet" {
@@ -151,6 +161,8 @@ public struct TranscribeCommand: ParsableCommand {
             try runParakeetTranscription()
         case "nemotron":
             try runNemotronTranscription()
+        case "nemotron-transcribe":
+            try runNemotronOfflineTranscription()
         case "omnilingual":
             try runOmnilingualTranscription()
         case "whisper":
@@ -216,9 +228,14 @@ public struct TranscribeCommand: ParsableCommand {
             print("  Loaded \(audio.count) samples (\(String(format: "%.2f", duration))s)")
 
             print("Loading Cohere Transcribe model: \(modelId)")
-            let asrModel = try await CohereTranscribeModel.load(
-                modelId,
-                progressHandler: { reportProgress($0, "Downloading") })
+            let asrModel: any SpeechRecognitionModel
+            if CohereTranscribeV2Model.isV2Checkpoint(modelId) {
+                asrModel = try await CohereTranscribeV2Model.load(
+                    modelId, progressHandler: { reportProgress($0, "Downloading") })
+            } else {
+                asrModel = try await CohereTranscribeModel.load(
+                    modelId, progressHandler: { reportProgress($0, "Downloading") })
+            }
 
             print("Transcribing...")
             let startTime = CFAbsoluteTimeGetCurrent()
@@ -365,7 +382,38 @@ public struct TranscribeCommand: ParsableCommand {
         }
     }
 
+    func loadHotwords() throws -> HotwordSet? {
+        guard hotwords != nil || hotwordsFile != nil else { return nil }
+        var phrases = (hotwords ?? "").split(separator: ",").map { HotwordSet.Phrase(String($0)) }
+        if let path = hotwordsFile {
+            let url = URL(fileURLWithPath: path)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+                throw ValidationError("Cannot read hotwords as UTF-8 from \(path).")
+            }
+            let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            for (index, line) in lines.enumerated() {
+                let entry = line.trimmingCharacters(in: .whitespaces)
+                guard !entry.isEmpty else { continue }
+                guard let colon = entry.lastIndex(of: ":") else {
+                    phrases.append(.init(entry))
+                    continue
+                }
+                let phrase = entry[..<colon].trimmingCharacters(in: .whitespaces)
+                let weight = entry[entry.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                guard !phrase.isEmpty, let score = Float(weight), score.isFinite, score > 0 else {
+                    throw ValidationError(
+                        "Expected a phrase with an optional positive score on line \(index + 1) of \(path).")
+                }
+                phrases.append(.init(phrase, score: score))
+            }
+        }
+        let set = HotwordSet(phrases: phrases)
+        guard !set.phrases.isEmpty else { throw ValidationError("Provide at least one hotword.") }
+        return set
+    }
+
     private func runBatchTranscription() throws {
+        let words = try loadHotwords()
         try runAsync {
             let modelId = resolveASRModelId(model)
             let detectedSize = ASRModelSize.detect(from: modelId)
@@ -383,7 +431,8 @@ public struct TranscribeCommand: ParsableCommand {
 
             print("Transcribing...")
             let startTime = CFAbsoluteTimeGetCurrent()
-            let result = try await runtime.transcribe(audio: audio, sampleRate: 24000, language: language, context: context)
+            let result = try await runtime.transcribe(
+                audio: audio, sampleRate: 24000, language: language, context: context, hotwords: words)
             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
             let duration = Float(audio.count) / 24000.0
             let rtf = elapsed / Double(duration)
@@ -574,6 +623,41 @@ public struct TranscribeCommand: ParsableCommand {
                 print("Result: \(result)")
                 print(String(format: "  Time: %.2fs, RTF: %.3f (warmup: %.2fs)", elapsed, rtf, warmupTime))
             }
+        }
+    }
+
+    private func runNemotronOfflineTranscription() throws {
+        try runAsync {
+            print("Loading audio: \(audioFile)")
+            let audio = try AudioFileLoader.load(
+                url: URL(fileURLWithPath: audioFile), targetSampleRate: 16_000)
+            let duration = Double(audio.count) / 16_000
+            print("  Loaded \(audio.count) samples (\(String(format: "%.2f", duration))s)")
+
+            let value = model.lowercased()
+            let source = ["0.6b", "default", "nvfp4"].contains(value)
+                ? NemotronTranscribeModel.defaultModelId : model
+            let path = (source as NSString).expandingTildeInPath
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            let isLocal = FileManager.default.fileExists(atPath: path)
+                || path.hasPrefix("/") || path.hasPrefix(".")
+
+            print("Loading Nemotron 3.5 Transcribe model: \(isLocal ? directory.path : source)")
+            let recognizer: NemotronTranscribeModel
+            if isLocal {
+                recognizer = try await NemotronTranscribeModel.load(from: directory)
+            } else {
+                recognizer = try await NemotronTranscribeModel.fromPretrained(
+                    modelId: source, progressHandler: { reportProgress($0, "Downloading") })
+            }
+
+            print("Transcribing...")
+            let started = CFAbsoluteTimeGetCurrent()
+            let text = try recognizer.transcribeText(
+                audio: audio, sampleRate: 16_000, language: language, context: context)
+            let elapsed = CFAbsoluteTimeGetCurrent() - started
+            print("Result: \(text)")
+            print(String(format: "  Time: %.2fs, RTF: %.3f", elapsed, elapsed / duration))
         }
     }
 
