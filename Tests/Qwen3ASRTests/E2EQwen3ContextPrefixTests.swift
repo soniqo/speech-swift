@@ -16,10 +16,16 @@ final class E2EQwen3ContextPrefixTests: XCTestCase {
     private func transcribe(
         _ audio: [Float], model: Qwen3ASRModel, context: String?, prefix: Qwen3ContextPrefix?, noRepeatNgramSize: Int
     ) -> String {
-        model.transcribe(
-            audio: audio, sampleRate: Self.sampleRate,
-            options: Qwen3DecodingOptions(
-                context: context, noRepeatNgramSize: noRepeatNgramSize, contextPrefix: prefix))
+        // The 20-second fixture would otherwise enable trigram blocking in both cases.
+        let options = Qwen3DecodingOptions(
+            context: context, noRepeatNgramSize: noRepeatNgramSize,
+            longInputThresholdSeconds: .infinity, contextPrefix: prefix)
+        let duration = Double(audio.count) / Double(Self.sampleRate)
+        let effective = options.adaptedFor(audioDurationSeconds: duration)
+        XCTAssertEqual(
+            Qwen3ASRModel.isGreedyFastPath(effective), noRepeatNgramSize == 0,
+            "Unexpected decoder path for noRepeatNgramSize = \(noRepeatNgramSize)")
+        return model.transcribe(audio: audio, sampleRate: Self.sampleRate, options: options)
     }
 
     func testPrefixLeavesTranscriptsUnchanged() async throws {
@@ -45,6 +51,30 @@ final class E2EQwen3ContextPrefixTests: XCTestCase {
                     expected)
             }
         }
+    }
+
+    func testReusingPrefixKeepsHotwordBiasLocalToEachCall() async throws {
+        let model = try await Qwen3ASRModel.fromPretrained()
+        let audio = Array(try loadAudio().prefix(10 * Self.sampleRate))
+        let prefix = try XCTUnwrap(model.makeContextPrefix(Self.vocabulary))
+        let words = HotwordSet(phrases: [
+            .init("replacement"), .init("replacement Part", score: 12),
+        ])
+
+        func transcribe(prefix: Qwen3ContextPrefix?, hotwords: HotwordSet? = nil) -> String {
+            model.transcribe(
+                audio: audio, sampleRate: Self.sampleRate,
+                options: Qwen3DecodingOptions(
+                    context: Self.vocabulary, hotwords: hotwords, contextPrefix: prefix))
+        }
+
+        let baseline = transcribe(prefix: nil)
+        let biased = transcribe(prefix: nil, hotwords: words)
+        XCTAssertNotEqual(biased, baseline)
+        XCTAssertTrue(baseline.contains("replacement part"), baseline)
+        XCTAssertTrue(biased.contains("replacement Part"), biased)
+        XCTAssertEqual(transcribe(prefix: prefix, hotwords: words), biased)
+        XCTAssertEqual(transcribe(prefix: prefix), baseline)
     }
 
     func testDecodingDoesNotChangeThePrefix() async throws {
