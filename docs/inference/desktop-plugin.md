@@ -66,6 +66,11 @@ CLI path.
 An external runtime upgrade does not automatically add tools to the frozen
 plugin catalogue.
 
+On macOS 27.2, the plugin runs the bundled default Kokoro model on the CPU
+to avoid a crash during Core ML warm-up. Synthesis may take longer. An explicit
+`SPEECH_COREML_COMPUTE_UNITS` setting takes precedence. Other models and
+external CLI installations keep their usual settings.
+
 The installer registers the extracted package in the personal local marketplace
 and preserves existing entries and backups. It rejects unsafe or ambiguous
 archive paths and conflicting catalogue edits during installation. Restart the desktop app and install

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, writeFile, rm, access, symlink, realpath } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, writeFile, rm, access, symlink, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -26,7 +26,8 @@ async function fixture(t, options = {}) {
     "import { access } from 'node:fs/promises';",
     'const argv=process.argv.slice(2);',
     'let stdin=""; for await(const chunk of process.stdin) stdin+=chunk;',
-    'await writeFile(' + JSON.stringify(log + '.tmp') + ',JSON.stringify({argv,stdin,cwd:process.cwd(),pid:process.pid}));await rename(' + JSON.stringify(log + '.tmp') + ',' + JSON.stringify(log) + ');',
+    'const computeUnits = process.env.SPEECH_COREML_COMPUTE_UNITS;',
+    'await writeFile(' + JSON.stringify(log + '.tmp') + ',JSON.stringify({argv,stdin,computeUnits,cwd:process.cwd(),pid:process.pid}));await rename(' + JSON.stringify(log + '.tmp') + ',' + JSON.stringify(log) + ');',
     ...(options.descendant ? [
       'const descendant = spawn(process.execPath, ["-e", ' + JSON.stringify(descendantSource) + '], { stdio: "ignore" });',
       'descendant.unref(); await writeFile(' + JSON.stringify(descendantLog) + ', String(descendant.pid));',
@@ -121,6 +122,36 @@ test('executes fixed command without a shell and returns the real output and art
   const stdout = result.artifacts.find((item) => item.path.endsWith('stdout.txt'));
   assert.match((await runtime.readArtifact(stdout.uri)).bytes.toString(), /known CLI output/);
   await assert.rejects(() => access(runtime.lockPath));
+});
+
+test('only bundled default Kokoro uses CPU on macOS 27.2 and respects explicit compute settings', async (t) => {
+  const { runtime, log, dir } = await fixture(t);
+  const external = runtime.env.SPEECH_CLI_BINARY;
+  await mkdir(join(dir, 'native'));
+  await copyFile(external, join(dir, 'native', 'speech'));
+  runtime.pluginRoot = dir;
+  delete runtime.env.SPEECH_CLI_BINARY;
+  delete runtime.env.SPEECH_COREML_COMPUTE_UNITS;
+  runtime.system.release = '27.2.0';
+
+  async function computeUnits(command = 'kokoro', args = { text: 'Hello' }) {
+    const result = await runtime.runCommand(command, args);
+    assert.equal(result.exit_code, 0);
+    return JSON.parse(await readFile(log)).computeUnits;
+  }
+  assert.equal(await computeUnits(), 'cpuOnly');
+  assert.equal(await computeUnits('kokoro', { text: 'Hi', model: 'aufklarer/Kokoro-82M-CoreML' }), 'cpuOnly');
+  assert.equal(runtime.env.SPEECH_COREML_COMPUTE_UNITS, undefined);
+  assert.equal(await computeUnits('kokoro', { text: 'Hallo', model: 'other/model' }), undefined);
+  assert.equal(await computeUnits('transcribe', { audio_file: 'sample.wav' }), undefined);
+  runtime.env.SPEECH_COREML_COMPUTE_UNITS = 'ane';
+  assert.equal(await computeUnits(), 'ane');
+  delete runtime.env.SPEECH_COREML_COMPUTE_UNITS;
+  runtime.system.release = '27.3.0';
+  assert.equal(await computeUnits(), undefined);
+  runtime.system.release = '27.2.0';
+  runtime.env.SPEECH_CLI_BINARY = external;
+  assert.equal(await computeUnits(), undefined);
 });
 
 test('supports selected working directories and stdin', async (t) => {

@@ -39,12 +39,16 @@ export class SpeechCLIRuntime extends SpeechRuntime {
     return undefined;
   }
 
+  isBundledCli(binary) {
+    return Boolean(this.pluginRoot && binary === join(this.pluginRoot, 'native', 'speech'));
+  }
+
   async status() {
     let locked = false;
     try { await lstat(this.lockPath); locked = true; } catch (error) { if (error.code !== 'ENOENT') throw error; }
     const binary = await this.findCliBinary();
     const cli = Boolean(binary);
-    const bundled = Boolean(this.pluginRoot && binary === join(this.pluginRoot, 'native', 'speech'));
+    const bundled = this.isBundledCli(binary);
     return { ready: this.supported() && cli && !locked,
       platform_supported: this.supported(), runtime_installed: cli, inference_busy: locked,
       model_downloads: 'Required model files download from Hugging Face on first use and remain in the speech cache.',
@@ -144,8 +148,16 @@ export class SpeechCLIRuntime extends SpeechRuntime {
         preview = Buffer.concat([preview, chunk]).subarray(-PREVIEW_BYTES);
         callback(null, chunk);
       } });
+      // The bundled Kokoro model aborts in MPSGraph during warm-up on macOS 27.2.
+      // Limit the workaround to this child so other commands keep their own defaults.
+      let env = this.env;
+      if (command === 'kokoro' && this.isBundledCli(binary) && this.system.release.startsWith('27.2.')
+          && !env.SPEECH_COREML_COMPUTE_UNITS
+          && (args.model === undefined || args.model === spec.arguments.find((arg) => arg.key === 'model')?.default)) {
+        env = { ...env, SPEECH_COREML_COMPUTE_UNITS: 'cpuOnly' };
+      }
       child = spawn(binary, invocation.argv, {
-        cwd, env: this.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+        cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       });
       exited = new Promise((ok) => {
         child.once('close', (code, signalName) => ok({ code, signal: signalName }));
