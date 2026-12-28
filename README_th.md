@@ -350,7 +350,7 @@ make build
 - **[iOSEchoDemo](Examples/iOSEchoDemo/)** — เดโม echo สำหรับ iOS (Parakeet ASR + Kokoro TTS) ใช้งานได้บนอุปกรณ์จริงและซิมูเลเตอร์
 - **[PersonaPlexDemo](Examples/PersonaPlexDemo/)** — ผู้ช่วยเสียงสนทนาพร้อมอินพุตจากไมโครโฟน VAD และบริบทหลายเทิร์น บน macOS RTF ~0.94 บน M2 Max (เร็วกว่าเรียลไทม์)
 - **[Soniqo VoiceChat CLI](docs/inference/voicechat.md)** ([คู่มือ](https://soniqo.audio/th/guides/speech-to-speech)) — ผู้ช่วยเทอร์มินัล Nemotron 11B แบบ full-duplex ที่มีคำบรรยาย RNN-T แบบสด การจัดคิวสนทนาโดยโมเดล รายละเอียด EAR-TTS แบบปรับตัว และเครื่องมือ MCP ที่เลือกใช้ได้ การตั้งค่า Apple Reminders ที่ให้มาจะเปิดเฉพาะการสร้าง แสดงรายการ และอัปเดต
-- **[SpeechDemo](Examples/SpeechDemo/)** — การเขียนตามคำบอกและการสังเคราะห์ TTS ในอินเทอร์เฟซแบบแท็บ บน macOS
+- **[SpeechDemo](Examples/SpeechDemo/)** — ใช้ Dictate, Speak และ Echo บน macOS เมื่อใช้ Echo ให้รอจนจบคำตอบแต่ละครั้งก่อนพูดต่อ
 
 เรียกใช้เดโมเตือนความจำ VoiceChat หลัง build แบบ release:
 

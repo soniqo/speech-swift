@@ -250,7 +250,7 @@ PlayerNode is gap-prone for streaming TTS because each buffer must be scheduled 
 
 - **Speak tab (standalone TTS playback)**: Uses `AVAudioSourceNode` with the ring buffer architecture described above. No microphone is active, so AEC is irrelevant. The render callback guarantees gap-free audio even when TTS chunk timing is uneven.
 
-- **Echo tab (full-duplex voice pipeline)**: Uses `AVAudioPlayerNode` because AEC is essential — without it, the microphone picks up TTS output and feeds it back into the pipeline as a new utterance, creating an infinite echo loop. The pre-buffer strategy mitigates the gap risk by accumulating enough audio before playback starts.
+- **Echo tab** uses `StreamingAudioPlayer` with an `AVAudioSourceNode` attached to the microphone’s engine. The demo disables interruptions. From a nonempty transcription or the start of a response until playback finishes, the input tap sends an equal number of silent samples to `VoicePipeline`. This preserves timing without letting the speaker output start another turn. When the player drains, Echo resumes listening. A reset invalidates any queued completion from the previous reply.
 
 - **`speech voice-chat`**: Uses `FullDuplexAudioIO`, which owns one
   `AVAudioEngine` for both microphone capture and an `AVAudioPlayerNode`.

@@ -25,7 +25,7 @@ public enum PipelineState: Int {
 }
 
 /// Events emitted by the voice pipeline.
-public enum PipelineEvent {
+public enum PipelineEvent: Sendable {
     case sessionCreated
     case speechStarted
     case speechEnded

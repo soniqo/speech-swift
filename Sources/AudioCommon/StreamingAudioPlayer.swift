@@ -121,6 +121,8 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
 
     public private(set) var isPlaying = false
     private var playbackFinishedFired = false
+    // A render completion can still be queued on the main thread after a reset.
+    private var generationID: UInt64 = 0
 
     /// Pre-buffer duration in seconds. Playback starts after this much audio accumulates.
     /// Default 1.0s — sufficient for streaming TTS at RTF < 0.6.
@@ -318,13 +320,17 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
         playbackStarted = true
         let hasEngine = sourceNode != nil
         let empty = (ringBuffer?.availableToRead ?? 0) == 0
-        let written = totalWritten
+        let finishNow = !hasEngine || (empty && totalWritten == 0)
+        guard !playbackFinishedFired else {
+            lock.unlock()
+            return
+        }
+        let generation = generationID
+        if finishNow { playbackFinishedFired = true }
         lock.unlock()
 
-        // No engine or nothing was written — fire immediately
-        if !hasEngine || (empty && written == 0) {
-            guard !playbackFinishedFired else { return }
-            playbackFinishedFired = true
+        // No engine or nothing was written — fire immediately.
+        if finishNow {
             isPlaying = false
             ringBuffer?.reclaimConsumed()
             onPlaybackFinished?()
@@ -335,14 +341,14 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
         // when the buffer drains, but if the render thread isn't running (e.g.
         // simulator, or audio route change), we poll the buffer to detect
         // completion reliably. Works on both device and simulator.
-        startCompletionPolling()
+        startCompletionPolling(for: generation)
     }
 
     private var completionPollTimer: DispatchSourceTimer?
     private var lastPolledRead: Int = 0
     private var noProgressPolls: Int = 0
 
-    private func startCompletionPolling() {
+    private func startCompletionPolling(for generation: UInt64) {
         completionPollTimer?.cancel()
         lastPolledRead = -1
         noProgressPolls = 0
@@ -350,18 +356,22 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
         timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            // Already fired by render callback — stop polling
+            // Claim completion under the same lock as the render callback.
+            self.lock.lock()
+            guard self.generationID == generation else {
+                self.lock.unlock()
+                return
+            }
             guard !self.playbackFinishedFired else {
+                self.lock.unlock()
                 self.completionPollTimer?.cancel()
                 self.completionPollTimer = nil
                 return
             }
-            self.lock.lock()
             let complete = self.generationComplete
             let remaining = self.ringBuffer?.availableToRead ?? 0
             let read = self.totalRead
             let written = self.totalWritten
-            self.lock.unlock()
 
             // All samples consumed (or render thread never started reading)
             let drained = remaining == 0 && read >= written && written > 0
@@ -382,11 +392,13 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
             }
             let frozen = complete && self.noProgressPolls >= 3 && read > 0 && read < written
 
-            if complete && (drained || stalled || frozen) {
+            let finished = complete && (drained || stalled || frozen)
+            if finished { self.playbackFinishedFired = true }
+            self.lock.unlock()
+
+            if finished {
                 self.completionPollTimer?.cancel()
                 self.completionPollTimer = nil
-                guard !self.playbackFinishedFired else { return }
-                self.playbackFinishedFired = true
                 self.isPlaying = false
                 self.ringBuffer?.reclaimConsumed()
                 self.onPlaybackFinished?()
@@ -403,6 +415,8 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
         lastPolledRead = -1
         noProgressPolls = 0
         lock.lock()
+        generationID &+= 1
+        isPlaying = false
         generationComplete = false
         playbackFinishedFired = false
         playbackStarted = false
@@ -423,22 +437,11 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
 
     /// Stop immediately.
     public func fadeOutAndStop() {
-        lock.lock()
-        generationComplete = false
-        playbackStarted = false
-        isFirstChunk = true
-        totalWritten = 0
-        totalRead = 0
-        underflowEvents = 0
-        ringBuffer?.reset()
-        lock.unlock()
-        isPlaying = false
+        resetGeneration()
     }
 
     /// Stop and release resources.
     public func stop() {
-        completionPollTimer?.cancel()
-        completionPollTimer = nil
         if let eng = engine, let node = sourceNode {
             eng.disconnectNodeOutput(node)
             eng.detach(node)
@@ -448,16 +451,7 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
         sourceNode = nil
         format = nil
         upsampler = nil
-        lock.lock()
-        generationComplete = false
-        playbackStarted = false
-        isFirstChunk = true
-        totalWritten = 0
-        totalRead = 0
-        underflowEvents = 0
-        ringBuffer?.reset()
-        lock.unlock()
-        isPlaying = false
+        resetGeneration()
     }
 
     // MARK: - Private
@@ -481,6 +475,9 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
             let started = self.playbackStarted
             let complete = self.generationComplete
             let available = rb.availableToRead
+            let generation = self.generationID
+            let finished = started && complete && available == 0 && !self.playbackFinishedFired
+            if finished { self.playbackFinishedFired = true }
             self.lock.unlock()
 
             if !started {
@@ -501,13 +498,12 @@ public final class StreamingAudioPlayer: @unchecked Sendable {
                     }
                 }
                 self.lock.lock()
-                self.totalRead += read
+                if self.generationID == generation { self.totalRead += read }
                 self.lock.unlock()
-            } else if complete && !self.playbackFinishedFired {
-                // Buffer empty + generation done = playback finished (fire once)
-                self.playbackFinishedFired = true
+            } else if finished {
                 dst.update(repeating: 0, count: frames)
                 DispatchQueue.main.async {
+                    guard self.lock.withLock({ self.generationID == generation }) else { return }
                     self.isPlaying = false
                     self.ringBuffer?.reclaimConsumed()
                     self.onPlaybackFinished?()

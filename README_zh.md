@@ -352,7 +352,7 @@ make build
 - **[iOSEchoDemo](Examples/iOSEchoDemo/)** — iOS 回声 demo（Parakeet ASR + Kokoro TTS）。支持设备和模拟器。
 - **[PersonaPlexDemo](Examples/PersonaPlexDemo/)** — 带麦克风输入、VAD 和多轮上下文的对话式语音助手。macOS。M2 Max 上 RTF 约 0.94（快于实时）。
 - **[Soniqo VoiceChat CLI](docs/inference/voicechat.md)**（[指南](https://soniqo.audio/zh/guides/speech-to-speech)）— 原生全双工 Nemotron 11B 终端助手，提供实时 RNN-T 字幕、模型驱动的轮次控制、自适应 EAR-TTS 细节和可选 MCP 工具。随附的 Apple Reminders 配置仅开放创建、列出和更新操作。
-- **[SpeechDemo](Examples/SpeechDemo/)** — 标签式界面中的听写与 TTS 合成。macOS。
+- **[SpeechDemo](Examples/SpeechDemo/)** — 在 macOS 上使用 Dictate、Speak 和 Echo。使用 Echo 时，请等每次回复播放完毕后再说话。
 
 完成 release 构建后运行 VoiceChat 提醒事项 demo：
 
