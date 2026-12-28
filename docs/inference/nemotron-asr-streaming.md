@@ -27,6 +27,39 @@ for chunk in audioChunks {
 let finals = try session.finalize()
 ```
 
+### Model-agnostic streaming
+
+Both the Core ML and MLX models conform to AudioCommon's
+`StreamingRecognitionModel`. The common session owns its cache state and
+accepts ordered `CapturedAudioChunk` values, so callers can swap Nemotron and
+Parakeet without rebuilding the audio-input pipeline:
+
+```swift
+import AudioCommon
+
+let source = AudioFileLoader.stream(
+    url: inputURL,
+    options: AudioFileStreamOptions(
+        targetSampleRate: 16_000,
+        chunkDuration: 0.32,
+        channelSelection: .mixAll))
+let session = try model.makeStreamingSession(language: "de-DE")
+
+for try await chunk in source {
+    for update in try session.push(chunk) {
+        render(text: update.text, final: update.isFinal)
+    }
+}
+for update in try session.finish() {
+    render(text: update.text, final: true)
+}
+```
+
+`AudioFileLoader.stream` is pull-driven and bounded-memory. Multichannel files
+are averaged by default; use `.first` or `.select([indices])` when channel
+routing is known. Resampling happens in the source, because a session rejects
+chunks whose `sampleRate` does not equal its `inputSampleRate`.
+
 ## Native MLX INT5 and INT8
 
 `NemotronStreamingASRMLXModel` runs the quantized encoder, prompt kernel,
@@ -342,7 +375,7 @@ The release MLX benchmark exercises the actual cache-aware 320 ms path
 ## Tests
 
 ```bash
-make test                                          # unit + E2E (downloads HF model first time)
+make test                                          # curated no-download smoke/regression suite
 swift test --filter WordBoosting                  # word boosting unit tests + E2E A/B smoke test
 swift test --filter NemotronMLXTests              # model-free MLX loader/config tests
 NEMOTRON_MLX_LOCAL_BUNDLE=/path/to/int5 \
@@ -359,3 +392,26 @@ swift test --filter E2EHiBisect                    # Hindi divergence diagnostic
 ```
 
 Set `NEMOTRON_35_LOCAL_BUNDLE=/tmp/Nemotron-3.5-CoreML-320ms` to skip the HF download and use a local bundle.
+
+Nightly runs Nemotron in its own `nemotron-streaming-mlx-coreml` shard,
+separate from Qwen3 and Parakeet streaming tests. To reproduce its Core ML
+harsh-audio regression with the same compute setting:
+
+```bash
+SPEECH_COREML_COMPUTE_UNITS=cpuOnly \
+  swift test --disable-sandbox --no-parallel \
+    --filter '^NemotronStreamingASRTests[.]E2ENemotronHarshAudioTests/'
+```
+
+The overlap regression uses the checked-in
+`Tests/NemotronStreamingASRTests/Resources/overlapped_speech.wav` fixture
+(24 kHz, mono, 16-bit PCM) to keep the audio identical across runs. It
+preserves the two original Kokoro sentences: `af_heart` says “The conference room had a
+long oak table beneath the windows” and `am_adam` says “Please verify your
+credentials and confirm the booking time.” The second voice starts 320 ms
+(7,680 samples) later and is attenuated by 3 dB. That one-chunk lead-in
+primes recognition before the voices overlap; simultaneous synthetic
+onsets can produce empty transcripts even when both voices transcribe
+correctly on their own. Every decode must produce a nonempty
+transcript without language tags across three fresh sessions. The model-free
+`HarshAudioFixtureTests` pins the WAV checksum and validates its audio format.

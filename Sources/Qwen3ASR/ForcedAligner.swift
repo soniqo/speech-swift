@@ -59,6 +59,8 @@ public enum ForcedAlignerVariant: String, CaseIterable, Sendable {
 /// vocab lm_head with a 5000-class timestamp classification head.
 /// Inference is non-autoregressive (single forward pass).
 public class Qwen3ForcedAligner {
+    var mlxCacheLimitLease = MLXCacheLimitCoordinator.shared.acquireDefault()
+
     public let audioEncoder: Qwen3AudioEncoder
     public let textDecoder: any ForcedAlignerTextDecoding
     public let classifyHead: Linear
@@ -97,10 +99,12 @@ public class Qwen3ForcedAligner {
     /// LIS correction collapses into a flat plateau — every trailing word
     /// shares the same timestamp.
     ///
-    /// `alignLong` runs `align` on the full audio, detects the trailing
-    /// plateau, keeps the reliable prefix, then re-aligns the remaining
-    /// audio + remaining words and offsets timestamps. Iterates until no
-    /// plateau remains or the remaining work is below a minimum chunk size.
+    /// `alignLong` runs `align` on the full audio, finds the first point of
+    /// saturation (a word stamped past the audio's end, or a plateau run
+    /// anywhere in the sequence), keeps the reliable prefix, then re-aligns
+    /// the remaining audio + remaining words and offsets timestamps.
+    /// Iterates until no saturation remains or the remaining work is below
+    /// a minimum chunk size.
     ///
     /// For audio shorter than the threshold this is a one-pass call into
     /// `align`. For longer audio it pays one extra align pass per chunk.
@@ -111,12 +115,12 @@ public class Qwen3ForcedAligner {
         language: String = "English",
         progressHandler: ((String) -> Void)? = nil
     ) -> [AlignedWord] {
-        // The model is reliable up to ~270s on the bundles we ship; we
-        // don't try to be too aggressive with the threshold so the
-        // single-pass case stays the common path. The plateau detector
-        // does the actual work — this is just a fast bypass when there's
-        // no risk of saturation.
-        let bypassThresholdSeconds: Float = 240
+        // Saturation is checked on EVERY pass, whatever the duration: the
+        // ~270s reliable range was measured on wideband read speech, and on
+        // narrowband or out-of-domain audio the classify head collapses far
+        // earlier (observed at 60-220s on 8 kHz telephone material). The
+        // detector is cheap; only genuinely tiny inputs skip it.
+        let bypassThresholdSeconds: Float = 20
         let minChunkSeconds: Float = 5
         let plateauTolerance: Float = 0.1     // seconds; "same start time" if diff < this
         let plateauMinWords = 5               // need ≥ N stuck words to call it a plateau
@@ -145,12 +149,19 @@ public class Qwen3ForcedAligner {
                 break
             }
 
-            let plateauStart = Self.findTrailingPlateauStart(
-                aligned, tolerance: plateauTolerance, minSize: plateauMinWords
+            let plateauStart = Self.findFirstSaturation(
+                aligned, durationSec: durationSec,
+                tolerance: plateauTolerance, minSize: plateauMinWords
             )
             if plateauStart == aligned.count {
-                // No plateau — alignment looks healthy.
+                // No saturation — alignment looks healthy.
                 allAligned.append(contentsOf: Self.offsetWords(aligned, by: offsetSec))
+                break
+            }
+            guard plateauStart > 0 else {
+                // Saturated from the first word: no reliable prefix to keep and
+                // no split point to recurse on. Return what we have rather than
+                // loop; the caller sees a short result instead of garbage.
                 break
             }
 
@@ -222,6 +233,32 @@ public class Qwen3ForcedAligner {
         return (n - plateauStart) >= minSize ? plateauStart : n
     }
 
+    /// First index at which the alignment stops being trustworthy: a word
+    /// stamped past the audio's end, or the start of ANY plateau run of
+    /// `minSize` words sharing one timestamp. The trailing-plateau walk above
+    /// only sees saturation at the very end; on narrowband or out-of-domain
+    /// audio the classify head collapses mid-sequence too, and every word
+    /// after that point is interpolation, not evidence.
+    static func findFirstSaturation(
+        _ aligned: [AlignedWord], durationSec: Float,
+        tolerance: Float, minSize: Int
+    ) -> Int {
+        let n = aligned.count
+        for (i, word) in aligned.enumerated() where word.endTime > durationSec + 0.25 {
+            return i
+        }
+        guard n > minSize else { return n }
+        var runStart = 0
+        for i in 1..<n {
+            if abs(aligned[i].startTime - aligned[runStart].startTime) >= tolerance {
+                runStart = i
+            } else if i - runStart + 1 >= minSize {
+                return runStart
+            }
+        }
+        return n
+    }
+
     /// Align text to audio, producing word-level timestamps.
     ///
     /// - Parameters:
@@ -261,7 +298,7 @@ public class Qwen3ForcedAligner {
             return []
         }
 
-        // 3. Build input_ids with chat template
+        // 3. Build the audio prompt followed by timestamp-slotted text
         let inputIds = buildInputIds(
             slottedTokenIds: slotted.tokenIds,
             numAudioTokens: numAudioTokens,
@@ -292,7 +329,7 @@ public class Qwen3ForcedAligner {
         let logits = classifyHead(hiddenStates)
 
         // 7. Extract logits at timestamp positions → argmax → raw indices
-        // Adjust timestamp positions to account for the chat template prefix
+        // Offset timestamp positions past the audio prompt
         let absoluteTimestampPositions = slotted.timestampPositions.map { $0 + slottedTextStart }
 
         var rawIndices: [Int] = []
@@ -302,8 +339,21 @@ public class Qwen3ForcedAligner {
             rawIndices.append(Int(idx))
         }
 
-        // 8. Apply LIS monotonicity correction
-        let correctedIndices = TimestampCorrection.enforceMonotonicity(rawIndices)
+        // 8. Apply LIS monotonicity correction.
+        //
+        // Exclude indices beyond the audio's actual extent from the anchors.
+        // The classify head addresses classifyNum slots (400s) regardless of input length, and on
+        // hard audio it emits confident indices far past the end of the file.
+        // Those are not timestamps, and worse, a slow upward drift of garbage
+        // is monotonic -- fed to LIS uncapped it becomes the anchor set and the
+        // genuine indices get interpolated away. Clamping first would make an
+        // invalid run count as repeated anchors, so retain only in-range candidates.
+        let durationSec = Float(audio.count) / Float(sampleRate)
+        let maxIndex = min(
+            config.classifyNum - 1,
+            Int((durationSec / config.timestampSegmentTime).rounded(.up))
+        )
+        let correctedIndices = TimestampCorrection.enforceMonotonicity(rawIndices, maxIndex: maxIndex)
 
         // Optional raw/corrected dump for bug-triage of misaligned timestamps.
         if ProcessInfo.processInfo.environment["ALIGN_DEBUG"] == "1" {
@@ -324,8 +374,8 @@ public class Qwen3ForcedAligner {
 
             guard endIdx < correctedIndices.count else { break }
 
-            let startTime = Float(correctedIndices[startIdx]) * segmentTime
-            let endTime = Float(correctedIndices[endIdx]) * segmentTime
+            let startTime = min(Float(correctedIndices[startIdx]) * segmentTime, durationSec)
+            let endTime = min(Float(correctedIndices[endIdx]) * segmentTime, durationSec)
 
             alignedWords.append(AlignedWord(
                 text: word,
@@ -339,43 +389,26 @@ public class Qwen3ForcedAligner {
 
     // MARK: - Private Helpers
 
-    /// Build full input_ids sequence with chat template
+    /// Build Qwen's audio prompt followed by timestamp-slotted text
     private func buildInputIds(
         slottedTokenIds: [Int],
         numAudioTokens: Int,
         tokenizer: Qwen3Tokenizer,
         language: String
     ) -> [Int] {
-        let imStartId = Qwen3ASRTokens.imStartTokenId
-        let imEndId = Qwen3ASRTokens.imEndTokenId
         let audioStartId = Qwen3ASRTokens.audioStartTokenId
         let audioEndId = Qwen3ASRTokens.audioEndTokenId
         let audioPadId = Qwen3ASRTokens.audioTokenId
-        let newlineId = 198
 
-        // Token IDs for role names
-        let systemId = 8948
-        let userId = 872
-        let assistantId = 77091
-
-        var ids: [Int] = []
-
-        // <|im_start|>system\n<|im_end|>\n
-        ids.append(contentsOf: [imStartId, systemId, newlineId, imEndId, newlineId])
-
-        // <|im_start|>user\n<|audio_start|>
-        ids.append(contentsOf: [imStartId, userId, newlineId, audioStartId])
+        // Qwen's aligner prompt has no chat roles (qwen_asr encode_timestamp).
+        var ids: [Int] = [audioStartId]
 
         // <|audio_pad|> * numAudioTokens
         for _ in 0..<numAudioTokens {
             ids.append(audioPadId)
         }
 
-        // <|audio_end|><|im_end|>\n
-        ids.append(contentsOf: [audioEndId, imEndId, newlineId])
-
-        // <|im_start|>assistant\n
-        ids.append(contentsOf: [imStartId, assistantId, newlineId])
+        ids.append(audioEndId)
 
         // Slotted text with timestamp tokens
         ids.append(contentsOf: slottedTokenIds)
@@ -402,8 +435,12 @@ public extension Qwen3ForcedAligner {
         modelId: String = "aufklarer/Qwen3-ForcedAligner-0.6B-4bit",
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
+        downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> Qwen3ForcedAligner {
+        let loadingCacheLimit = MLXCacheLimitCoordinator.shared.acquireDefault()
+        defer { loadingCacheLimit?.release() }
+
         progressHandler?(0.0, "Downloading model...")
 
         let cacheDir = try cacheDir ?? HuggingFaceDownloader.getCacheDirectory(for: modelId)
@@ -415,6 +452,7 @@ public extension Qwen3ForcedAligner {
             additionalFiles: ["vocab.json", "merges.txt", "tokenizer_config.json",
                               "quantize_config.json"],
             offlineMode: offlineMode,
+            downloadOptions: downloadOptions,
             progressHandler: { progress in
                 progressHandler?(progress * 0.8, "Downloading weights...")
             }
@@ -433,11 +471,13 @@ public extension Qwen3ForcedAligner {
             variant = .mlx4bit
         }
 
-        let model = Qwen3ForcedAligner(
-            audioConfig: .forcedAligner,
-            textConfig: variant.textConfig,
-            useFloatTextDecoder: variant.usesFloatTextDecoder
-        )
+        let model = withThrowawayRandomState {
+            Qwen3ForcedAligner(
+                audioConfig: .forcedAligner,
+                textConfig: variant.textConfig,
+                useFloatTextDecoder: variant.usesFloatTextDecoder
+            )
+        }
 
         // Load tokenizer
         let vocabPath = cacheDir.appendingPathComponent("vocab.json")

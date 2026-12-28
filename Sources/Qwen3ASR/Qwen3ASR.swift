@@ -25,6 +25,11 @@ public struct Qwen3DecodingOptions: Sendable {
     /// Context hint prepended to the decoder prompt.
     public var context: String?
 
+    /// Saved decoder state for the start of `context`, from
+    /// `Qwen3ASRModel.makeContextPrefix(_:)`. `context` must still hold the
+    /// full text. The batched greedy decoder ignores this.
+    public var contextPrefix: Qwen3ContextPrefix?
+
     /// HuggingFace-style repetition penalty. Divides the logits of tokens
     /// already generated this chunk by this factor before `argMax`.
     /// `1.0` disables; `1.1`–`1.3` is the common tuning range.
@@ -37,6 +42,9 @@ public struct Qwen3DecodingOptions: Sendable {
     /// `0` = greedy (argmax). `> 0` = sample with this temperature via
     /// Gumbel-max. Higher = more random.
     public var temperature: Float = 0.0
+
+    /// Prefer these phrases during MLX decoding. A nil or empty set has no effect.
+    public var hotwords: HotwordSet?
 
     /// Adaptive decoding threshold. When the input audio is longer than this
     /// many seconds AND the caller has left `noRepeatNgramSize` at 0 (the
@@ -57,20 +65,24 @@ public struct Qwen3DecodingOptions: Sendable {
         maxTokens: Int = 448,
         language: String? = nil,
         context: String? = nil,
+        hotwords: HotwordSet? = nil,
         repetitionPenalty: Float = 1.0,
         noRepeatNgramSize: Int = 0,
         temperature: Float = 0.0,
         longInputThresholdSeconds: Double = 15.0,
-        longInputNoRepeatNgramSize: Int = 3
+        longInputNoRepeatNgramSize: Int = 3,
+        contextPrefix: Qwen3ContextPrefix? = nil
     ) {
         self.maxTokens = maxTokens
         self.language = language
         self.context = context
+        self.hotwords = hotwords
         self.repetitionPenalty = repetitionPenalty
         self.noRepeatNgramSize = noRepeatNgramSize
         self.temperature = temperature
         self.longInputThresholdSeconds = longInputThresholdSeconds
         self.longInputNoRepeatNgramSize = longInputNoRepeatNgramSize
+        self.contextPrefix = contextPrefix
     }
 
     /// Length-gated auto-escalation. Returns a copy with
@@ -124,6 +136,11 @@ public class Qwen3ASRModel {
     /// 1.7B 8-bit MLX bundle — higher-capacity sibling of the default.
     public static let largeModelId = "aufklarer/Qwen3-ASR-1.7B-MLX-8bit"
 
+    /// Oruk Fourier 2B (CC BY-NC 4.0) English-specialized Qwen3-ASR 1.7B post-training.
+    /// MLX 8-bit weights live under `orukFourier2BSubfolder` inside the canonical HF repo.
+    public static let orukFourier2BModelId = "oruk/oruk-fourier-2b"
+    public static let orukFourier2BSubfolder = "mlx/8bit"
+
     /// CoreML-packaged variant for Neural Engine deployment.
     public static let coreMLModelId = "aufklarer/Qwen3-ASR-CoreML"
 
@@ -132,7 +149,7 @@ public class Qwen3ASRModel {
     public var textDecoder: QuantizedTextModel?
 
     /// Tokenizer for decoding output tokens
-    private var tokenizer: Qwen3Tokenizer?
+    private(set) var tokenizer: Qwen3Tokenizer?
 
     /// Text decoder config
     public let textConfig: TextDecoderConfig
@@ -140,12 +157,9 @@ public class Qwen3ASRModel {
     /// Whether the model weights are loaded and ready for inference.
     var _isLoaded = true
 
-    /// MLX cache limit captured at load time for the .large variant. Stored
-    /// per-instance so `unload()` can restore it — preventing the 4 GB cap
-    /// from leaking into co-loaded models (PersonaPlex loads ASR + LM + TTS
-    /// in the same process). `nil` when no cap was applied (small variant
-    /// or already-capped global state).
-    var savedMLXCacheLimit: Int?
+    /// Registration in the shared cache-budget coordinator. Released by
+    /// `unload()` or automatically when this model is destroyed.
+    var mlxCacheLimitLease: Qwen3ASRCacheLimitCoordinator.Lease? = MLXCacheLimitCoordinator.shared.acquireDefault()
 
     init(
         audioConfig: Qwen3AudioEncoderConfig = .default,
@@ -234,7 +248,8 @@ public class Qwen3ASRModel {
                     language: resolvedOptions.language,
                     maxTokens: resolvedOptions.maxTokens,
                     context: resolvedOptions.context,
-                    decodingOptions: resolvedOptions
+                    decodingOptions: resolvedOptions,
+                    checkCancellation: {}
                 )
                 continue
             }
@@ -270,12 +285,68 @@ public class Qwen3ASRModel {
         sampleRate: Int = 16000,
         options: Qwen3DecodingOptions
     ) -> String {
+        transcribe(
+            audio: audio, sampleRate: sampleRate, options: options,
+            checkCancellation: {})
+    }
+
+    /// Throwing entry point that validates model readiness and cooperatively
+    /// observes cancellation using the native cancellation-aware decoder.
+    public func transcribeThrowing(
+        audio: [Float],
+        sampleRate: Int = 16000,
+        options: Qwen3DecodingOptions = Qwen3DecodingOptions()
+    ) throws -> String {
+        try Task.checkCancellation()
+        guard _isLoaded, textDecoder != nil, tokenizer != nil else {
+            throw AudioModelError.inferenceFailed(operation: "transcribe", reason: "Model is not loaded")
+        }
+        return try transcribeCheckingCancellation(
+            audio: audio, sampleRate: sampleRate, options: options)
+    }
+
+    /// Cancellation-aware transcription for async callers.
+    ///
+    /// Decodes exactly like `transcribe(audio:sampleRate:options:)` but
+    /// observes Swift task cancellation at cooperative checkpoints: before
+    /// feature extraction, before the audio encoder, before decoder prefill,
+    /// and before every decoder step on both the greedy and the
+    /// repetition-aware paths. Once cancellation is observed, this throws
+    /// `CancellationError` instead of returning a partial transcript. MLX
+    /// work already in flight completes first, so cancellation latency is
+    /// bounded by one encoder/prefill evaluation or one token step.
+    ///
+    /// The synchronous `transcribe` overloads keep their non-throwing
+    /// contract and are not task-cancellation entry points. Use this method
+    /// from request-scoped tasks (HTTP handlers, WebSocket sessions, UI
+    /// tasks) where an abandoned request should release the GPU promptly.
+    public func transcribeCheckingCancellation(
+        audio: [Float],
+        sampleRate: Int = 16000,
+        options: Qwen3DecodingOptions = Qwen3DecodingOptions()
+    ) throws -> String {
+        try transcribe(
+            audio: audio, sampleRate: sampleRate, options: options,
+            checkCancellation: { try Task.checkCancellation() })
+    }
+
+    /// Shared implementation behind the synchronous and the
+    /// cancellation-aware entry points. `checkCancellation` is invoked at
+    /// each cooperative checkpoint; the synchronous API passes a no-op.
+    private func transcribe(
+        audio: [Float],
+        sampleRate: Int,
+        options: Qwen3DecodingOptions,
+        checkCancellation: () throws -> Void
+    ) rethrows -> String {
+        try checkCancellation()
         let durationSeconds = sampleRate > 0
             ? Double(audio.count) / Double(sampleRate)
             : 0.0
         let effective = options.adaptedFor(audioDurationSeconds: durationSeconds)
 
         let melFeatures = featureExtractor.process(audio, sampleRate: sampleRate)
+        try checkCancellation()
         let batchedFeatures = melFeatures.expandedDimensions(axis: 0)
         var audioEmbeds = audioEncoder(batchedFeatures)
         audioEmbeds = audioEmbeds.expandedDimensions(axis: 0)
@@ -283,13 +354,14 @@ public class Qwen3ASRModel {
             let shape = audioEmbeds.shape
             return "[Audio encoded: \(shape)] - Text decoder not loaded"
         }
-        return generateText(
+        return try generateText(
             audioEmbeds: audioEmbeds,
             textDecoder: textDecoder,
             language: effective.language,
             maxTokens: effective.maxTokens,
             context: effective.context,
-            decodingOptions: effective
+            decodingOptions: effective,
+            checkCancellation: checkCancellation
         )
     }
 
@@ -345,7 +417,8 @@ public class Qwen3ASRModel {
                 language: effective.language,
                 maxTokens: effective.maxTokens,
                 context: effective.context,
-                decodingOptions: effective
+                decodingOptions: effective,
+                checkCancellation: {}
             )
         }
         return generateText(
@@ -353,7 +426,8 @@ public class Qwen3ASRModel {
             textDecoder: textDecoder,
             language: effective.language,
             maxTokens: effective.maxTokens,
-            context: effective.context
+            context: effective.context,
+            checkCancellation: {}
         )
     }
 
@@ -364,14 +438,45 @@ public class Qwen3ASRModel {
     /// optional temperature sampling before each token selection. With the
     /// default `Qwen3DecodingOptions()` (repetition=1.0, no-repeat=0,
     /// temperature=0) behaviour is bit-identical to plain greedy.
+    ///
+    /// `checkCancellation` is invoked before decoder prefill and forwarded
+    /// to the decoder loop, which invokes it before each token's work is
+    /// submitted. Synchronous callers pass a no-op closure.
+    ///
+    /// Single-input transcription entry points share this decoder. Clear
+    /// reusable MLX buffers on return or cancellation so a long-running
+    /// process releases its scratch pool between requests.
     func generateText(
         audioEmbeds: MLXArray,
         textDecoder: QuantizedTextModel,
         language: String?,
         maxTokens: Int,
         context: String? = nil,
-        decodingOptions: Qwen3DecodingOptions = Qwen3DecodingOptions()
-    ) -> String {
+        decodingOptions: Qwen3DecodingOptions = Qwen3DecodingOptions(),
+        checkCancellation: () throws -> Void
+    ) rethrows -> String {
+        defer {
+            // Speculative greedy work can still be running at EOS or
+            // cancellation. Wait for its buffers to become reusable before
+            // clearing the pool, after the decoder's local arrays are gone.
+            StreamOrDevice.default.stream.synchronize()
+            Memory.clearCache()
+        }
+        return try generateTextImpl(
+            audioEmbeds: audioEmbeds, textDecoder: textDecoder,
+            language: language, maxTokens: maxTokens, context: context,
+            decodingOptions: decodingOptions, checkCancellation: checkCancellation)
+    }
+
+    private func generateTextImpl(
+        audioEmbeds: MLXArray,
+        textDecoder: QuantizedTextModel,
+        language: String?,
+        maxTokens: Int,
+        context: String?,
+        decodingOptions: Qwen3DecodingOptions,
+        checkCancellation: () throws -> Void
+    ) rethrows -> String {
         let T = Qwen3ASRTokens.self
         let numAudioTokens = audioEmbeds.dim(1)
         var inputIds: [Int32] = []
@@ -423,8 +528,16 @@ public class Qwen3ASRModel {
 
         // Initialize KV cache
         var cache: [(MLXArray, MLXArray)]? = nil
+        if let reused = decodingOptions.contextPrefix?.reusableState(
+            textBeforeAudio: inputIds[..<audioStartIndex], tokenCountWithAudio: inputEmbeds.dim(1),
+            decoder: textDecoder)
+        {
+            cache = reused.layerCaches
+            inputEmbeds = inputEmbeds[0..., reused.tokenCount..., 0...]
+        }
 
         // First pass: process the full input embeddings
+        try checkCancellation()
         let (hiddenStates, newCache) = textDecoder(inputsEmbeds: inputEmbeds, cache: cache)
         cache = newCache
 
@@ -441,19 +554,22 @@ public class Qwen3ASRModel {
         // manipulation, which would defeat the overlap.
         let generatedTokens: [Int32]
         if Self.isGreedyFastPath(decodingOptions) {
-            generatedTokens = Self.generateGreedyAsyncEval(
-                textDecoder: textDecoder,
-                initialLogits: logits,
-                cache: cache!,
-                maxTokens: maxTokens
-            )
-        } else {
-            generatedTokens = Self.generateSlow(
+            generatedTokens = try Self.generateGreedyAsyncEval(
                 textDecoder: textDecoder,
                 initialLogits: logits,
                 cache: cache!,
                 maxTokens: maxTokens,
-                options: decodingOptions
+                checkCancellation: checkCancellation
+            )
+        } else {
+            generatedTokens = try Self.generateSlow(
+                textDecoder: textDecoder,
+                initialLogits: logits,
+                cache: cache!,
+                maxTokens: maxTokens,
+                options: decodingOptions,
+                hotwordCursor: tokenizer.flatMap { decodingOptions.hotwords?.makeCursor(tokenizer: $0) },
+                checkCancellation: checkCancellation
             )
         }
 
@@ -472,13 +588,14 @@ public class Qwen3ASRModel {
     }
 
     /// Greedy with default options: temperature 0, no repetition penalty,
-    /// no n-gram blocking. The double-buffered asyncEval loop only kicks
+    /// no n-gram blocking or hotwords. The double-buffered asyncEval loop only kicks
     /// in for this configuration so we can guarantee bit-identical token
     /// sequences vs. the legacy `argMax(...).item()` decoder.
     static func isGreedyFastPath(_ options: Qwen3DecodingOptions) -> Bool {
         return options.repetitionPenalty == 1.0
             && options.noRepeatNgramSize == 0
             && options.temperature == 0.0
+            && (options.hotwords?.phrases.isEmpty ?? true)
     }
 
     static func resolveBatchDecodingOptions(
@@ -540,14 +657,22 @@ public class Qwen3ASRModel {
     /// Greedy correctness invariant: argMax is deterministic, so this
     /// produces the exact same token sequence as the legacy loop on
     /// matching inputs.
+    ///
+    /// Cooperative cancellation: `checkCancellation` runs exactly once
+    /// before each token's decoder work is submitted — here for token 0
+    /// (the first `asyncEval` also forces the prefill), then inside the
+    /// loop before every speculative N+1 graph. A throw abandons the
+    /// in-flight step; nothing further is queued on the GPU.
     static func generateGreedyAsyncEval(
         textDecoder: QuantizedTextModel,
         initialLogits: MLXArray,
         cache initialCache: [(MLXArray, MLXArray)],
-        maxTokens: Int
-    ) -> [Int32] {
+        maxTokens: Int,
+        checkCancellation: () throws -> Void
+    ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
         guard maxTokens > 0 else { return generatedTokens }
+        try checkCancellation()
 
         // Stage 0: argmax of the prefill's last logits. Stays lazy until
         // the first `.item()` below.
@@ -578,6 +703,7 @@ public class Qwen3ASRModel {
             var nextTokenArrN1: MLXArray? = nil
             var cacheN1: [(MLXArray, MLXArray)]? = nil
             if step + 1 < maxTokens {
+                try checkCancellation()
                 let nextEmbed = textDecoder.embedTokens(
                     nextTokenArr.expandedDimensions(axis: 0).expandedDimensions(axis: 0)
                 )
@@ -940,21 +1066,31 @@ public class Qwen3ASRModel {
         initialLogits: MLXArray,
         cache initialCache: [(MLXArray, MLXArray)],
         maxTokens: Int,
-        options: Qwen3DecodingOptions
-    ) -> [Int32] {
+        options: Qwen3DecodingOptions,
+        hotwordCursor: HotwordTrie.Cursor? = nil,
+        checkCancellation: () throws -> Void
+    ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
         guard maxTokens > 0 else { return generatedTokens }
         var cache: [(MLXArray, MLXArray)]? = initialCache
+        var cursor = hotwordCursor
 
+        // Cooperative cancellation: one checkpoint before each token's
+        // decoder work — here for token 0 (this pick forces the prefill),
+        // then per loop iteration after the EOS exit so natural termination
+        // never runs an extra checkpoint.
+        try checkCancellation()
         var nextToken = Self.pickNextToken(
             logits: initialLogits,
             generatedSoFar: generatedTokens,
-            options: options
+            options: options,
+            hotwordCursor: cursor
         )
         generatedTokens.append(nextToken)
 
         for _ in 1..<maxTokens {
             if nextToken == Int32(Qwen3ASRTokens.eosTokenId) { break }
+            try checkCancellation()
 
             let tokenEmbeds = textDecoder.embedTokens(
                 MLXArray([nextToken]).expandedDimensions(axis: 0)
@@ -964,10 +1100,12 @@ public class Qwen3ASRModel {
 
             let lastHiddenNext = hiddenStates[0..., (-1)..., .ellipsis]
             let logits = textDecoder.embedTokens.asLinear(lastHiddenNext)
+            cursor?.advance(token: Int(nextToken))
             nextToken = Self.pickNextToken(
                 logits: logits,
                 generatedSoFar: generatedTokens,
-                options: options
+                options: options,
+                hotwordCursor: cursor
             )
             generatedTokens.append(nextToken)
         }
@@ -977,7 +1115,7 @@ public class Qwen3ASRModel {
     // MARK: - Decoder knobs
 
     /// Pick the next token from a logits tensor, applying repetition
-    /// penalty, no-repeat n-gram masking, and optional temperature sampling.
+    /// penalty, phrase bias, no-repeat n-gram masking, and optional temperature sampling.
     ///
     /// With default options (repetition=1.0, noRepeat=0, temperature=0) the
     /// result is the same `argMax` the decoder used pre-refactor.
@@ -991,12 +1129,11 @@ public class Qwen3ASRModel {
     static func pickNextToken(
         logits: MLXArray,
         generatedSoFar: [Int32],
-        options: Qwen3DecodingOptions
+        options: Qwen3DecodingOptions,
+        hotwordCursor: HotwordTrie.Cursor? = nil
     ) -> Int32 {
         // Fast path — pure greedy, no modifications.
-        if options.repetitionPenalty == 1.0,
-           options.noRepeatNgramSize == 0,
-           options.temperature == 0 {
+        if hotwordCursor == nil && isGreedyFastPath(options) {
             return argMax(logits, axis: -1).squeezed().item(Int32.self)
         }
 
@@ -1020,6 +1157,9 @@ public class Qwen3ASRModel {
                 scores[idx] = v > 0 ? v / penalty : v * penalty
             }
         }
+
+        // Apply each phrase bonus before masking so a banned token stays banned.
+        hotwordCursor?.apply(to: &scores)
 
         // No-repeat-ngram: any next token whose emission would form a
         // repeated n-gram of size N gets pushed to -infinity.
@@ -1123,7 +1263,8 @@ public enum ASRModelSize {
 
     /// Detect model size from a HuggingFace model ID
     public static func detect(from modelId: String) -> ASRModelSize {
-        if modelId.contains("1.7B") || modelId.contains("1.7b") {
+        let lower = modelId.lowercased()
+        if lower.contains("1.7b") || lower.contains("fourier-2b") {
             return .large
         }
         return .small
@@ -1171,6 +1312,14 @@ internal enum Qwen3ASRMemory {
         return max(0, min(fourGB, quarterRAM))
     }
 
+    /// The 0.6B variant needs a smaller scratch pool than 1.7B. Bound it
+    /// to `min(1 GB, 12.5% of physical RAM)` for repeated transcription.
+    static func cacheLimitForSmall(physicalMemoryBytes: Int) -> Int {
+        let oneGB = 1 * 1024 * 1024 * 1024
+        let eighthRAM = physicalMemoryBytes / 8
+        return max(0, min(oneGB, eighthRAM))
+    }
+
     /// True when the 1.7B variant should print the soft RAM warning. Total
     /// (not available) RAM is the pragmatic signal — see threshold doc.
     static func shouldWarnForLarge(physicalMemoryBytes: UInt64) -> Bool {
@@ -1216,24 +1365,41 @@ internal enum Qwen3ASRMemory {
 // MARK: - Model Loading
 
 public extension Qwen3ASRModel {
-    /// Load model from HuggingFace hub with automatic weight downloading
+    /// Load model from HuggingFace hub with automatic weight downloading.
     static func fromPretrained(
         modelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
+        downloadOptions: DownloadOptions = .init(),
+        progressHandler: ((Double, String) -> Void)? = nil
+    ) async throws -> Qwen3ASRModel {
+        try await fromPretrained(
+            modelId: modelId, subfolder: nil, cacheDir: cacheDir, offlineMode: offlineMode,
+            downloadOptions: downloadOptions, progressHandler: progressHandler)
+    }
+
+    /// Load an MLX bundle from a Hugging Face repository subfolder.
+    ///
+    /// `cacheDir` is the repository cache root. The selected folder supplies
+    /// the configuration, weights, and tokenizer. The root `config.json` is
+    /// fetched when available for Hub attribution and is optional offline.
+    static func fromPretrained(
+        modelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
+        subfolder: String?,
+        cacheDir: URL? = nil,
+        offlineMode: Bool = false,
+        downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> Qwen3ASRModel {
         progressHandler?(0.0, "Downloading model...")
 
-        // Auto-detect model size and quantization bits from model ID
-        let modelSize = ASRModelSize.detect(from: modelId)
-        let detectedBits = ASRModelSize.detectBits(from: modelId)
+        let estimatedSize = ASRModelSize.detect(from: modelId)
 
         // Bug 4b: soft RAM warning for the 1.7B variant. Emit BEFORE the
         // download so users see it on the first byte, not after a 1.7 GB
         // transfer. Routed to stderr to keep stdout clean for NDJSON-IPC
         // consumers (speech-studio sidecar).
-        if modelSize == .large {
+        if estimatedSize == .large {
             let physical = ProcessInfo.processInfo.physicalMemory
             if Qwen3ASRMemory.shouldWarnForLarge(physicalMemoryBytes: physical) {
                 Qwen3ASRMemory.emitLargeRAMWarning(physicalMemoryBytes: physical)
@@ -1247,28 +1413,58 @@ public extension Qwen3ASRModel {
         // Get cache directory
         let cacheDir = try cacheDir ?? HuggingFaceDownloader.getCacheDirectory(for: modelId)
 
+        let modelDir: URL
+        let modelSize: ASRModelSize
+        let bits: Int
+        let bundleWeights: [URL]?
+        let handleDownloadProgress: (Double) -> Void = { progress in
+            progressHandler?(progress * 0.8, "Downloading weights...")
+        }
+
         // Download weights and tokenizer files (skips files that already exist on disk)
         // Download is the slowest part — give it 0-80% of progress
-        try await HuggingFaceDownloader.downloadWeights(
-            modelId: modelId,
-            to: cacheDir,
-            additionalFiles: ["vocab.json", "merges.txt", "tokenizer_config.json"],
-            offlineMode: offlineMode,
-            progressHandler: { progress in
-                progressHandler?(progress * 0.8, "Downloading weights...")
-            }
-        )
+        if let subfolder {
+            modelDir = try HuggingFaceDownloader.validatedLocalPath(directory: cacheDir, relativePath: subfolder)
+            bundleWeights = try await HuggingFaceDownloader.downloadWeights(
+                modelId: modelId,
+                to: cacheDir,
+                subfolder: subfolder,
+                requiredFiles: ["config.json", "vocab.json"],
+                additionalFiles: ["merges.txt", "tokenizer_config.json"],
+                offlineMode: offlineMode,
+                downloadOptions: downloadOptions,
+                progressHandler: handleDownloadProgress
+            )
+            let config = try MLXBundleConfiguration(contentsOf: modelDir.appendingPathComponent("config.json"))
+            modelSize = config.size
+            bits = config.bits
+        } else {
+            modelDir = cacheDir
+            modelSize = estimatedSize
+            bits = ASRModelSize.detectBits(from: modelId)
+            bundleWeights = nil
+            try await HuggingFaceDownloader.downloadWeights(
+                modelId: modelId,
+                to: cacheDir,
+                additionalFiles: ["vocab.json", "merges.txt", "tokenizer_config.json"],
+                offlineMode: offlineMode,
+                downloadOptions: downloadOptions,
+                progressHandler: handleDownloadProgress
+            )
+        }
 
         progressHandler?(0.80, "Loading tokenizer...")
 
         // Create model with appropriate config for detected size and bits
-        let model = Qwen3ASRModel(
-            audioConfig: modelSize.audioConfig,
-            textConfig: modelSize.textConfig(bits: detectedBits)
-        )
+        let model = withThrowawayRandomState {
+            Qwen3ASRModel(
+                audioConfig: modelSize.audioConfig,
+                textConfig: modelSize.textConfig(bits: bits)
+            )
+        }
 
         // Load tokenizer from vocab.json
-        let vocabPath = cacheDir.appendingPathComponent("vocab.json")
+        let vocabPath = modelDir.appendingPathComponent("vocab.json")
         if FileManager.default.fileExists(atPath: vocabPath.path) {
             let tokenizer = Qwen3Tokenizer()
             try tokenizer.load(from: vocabPath)
@@ -1278,44 +1474,28 @@ public extension Qwen3ASRModel {
         progressHandler?(0.85, "Loading audio encoder weights...")
 
         // Load audio encoder weights
-        try WeightLoader.loadWeights(into: model.audioEncoder, from: cacheDir)
+        let weightFiles = try bundleWeights ?? WeightLoader.safetensorFiles(in: modelDir)
+        try WeightLoader.loadWeights(into: model.audioEncoder, from: weightFiles)
 
         progressHandler?(0.92, "Loading text decoder weights...")
 
         // Initialize and load text decoder
         model.initializeTextDecoder()
         if let textDecoder = model.textDecoder {
-            try WeightLoader.loadTextDecoderWeights(into: textDecoder, from: cacheDir)
+            try WeightLoader.loadTextDecoderWeights(into: textDecoder, from: weightFiles)
         }
 
         MetalBudget.pinMemory()
 
-        // Bug 4b: cap MLX scratch pool for the 1.7B variant. Default cache
-        // limit tracks `recommendedMaxWorkingSetSize` which on a 16 GB Mac
-        // can grow to several GB during sustained decoding and trigger
-        // swap. Bounding to `min(4 GB, 25% of physical RAM)` leaves enough
-        // headroom for per-token decoder working set while keeping the
-        // total residency under the OS jetsam threshold. 0.6B path is
-        // unchanged.
-        //
-        // Process-global cap leak fix (adversarial review): we save the
-        // prior limit on the model instance and restore it in `unload()`,
-        // so co-loaded models in the same process (e.g. PersonaPlex
-        // loading ASR + LM + TTS) inherit our cap only for the lifetime
-        // of the loaded ASR. Stacks correctly across multiple ASR
-        // instances: each save captures whatever was active when it
-        // loaded, and each unload pops its own saved value.
-        if modelSize == .large {
-            let physical = Int(ProcessInfo.processInfo.physicalMemory)
-            let newCap = Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: physical)
-            // Only apply the cap if it would lower the current limit —
-            // never raise a limit a caller has already chosen for itself.
-            let currentLimit = MLX.Memory.cacheLimit
-            if newCap > 0 && newCap < currentLimit {
-                model.savedMLXCacheLimit = currentLimit
-                MLX.Memory.cacheLimit = newCap
-            }
-        }
+        // Register both variants in the process-wide budget. The shared
+        // coordinator preserves the tightest live ceiling and the caller's
+        // budget, including when models unload in a different order.
+        let physical = Int(ProcessInfo.processInfo.physicalMemory)
+        let cacheCeiling = modelSize == .large
+            ? Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: physical)
+            : Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: physical)
+        model.mlxCacheLimitLease = Qwen3ASRCacheLimitCoordinator.shared.acquire(
+            ceiling: cacheCeiling)
 
         // Bug 4f: post-load memory snapshot. Difference vs `memBeforeLoad`
         // is the model's load-time footprint (weights + activations +

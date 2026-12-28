@@ -25,6 +25,8 @@ private let log = OSLog(subsystem: "com.soniqo.qwen3chat", category: "MLX")
 /// ])
 /// ```
 public final class Qwen35MLXChat: @unchecked Sendable {
+    var mlxCacheLimitLease = MLXCacheLimitCoordinator.shared.acquireDefault()
+
     public static let defaultModelId = "aufklarer/Qwen3.5-0.8B-Chat-MLX"
 
     public let config: Qwen3ChatConfig
@@ -76,11 +78,32 @@ public final class Qwen35MLXChat: @unchecked Sendable {
 
     // MARK: - Factory
 
-    /// Quantization variant.
+    /// Quantization variant. The raw value names a subdirectory in the model repo.
+    ///
+    /// `int4` is retained for local checkpoints exported before INT5 existed. It is no longer
+    /// the default, and the repo's `int4/` directory is being retired — see
+    /// `defaultQuantization` for the measurement that decided it.
     public enum Quantization: String {
         case int4
+        case int5
         case int8
     }
+
+    /// The variant `fromPretrained` loads when the caller does not choose one.
+    ///
+    /// INT5, not INT4. Scored over 32,768 tokens per corpus against the bf16 reference, INT4
+    /// costs +19.90% wikitext perplexity, agrees with bf16 on 78.3% of top-1 tokens, and emits
+    /// valid strict JSON in 18 of 24 attempts — five of those six failures were unbalanced
+    /// braces, which a parser rejects outright rather than merely dislikes. INT5 costs
+    /// +2.19% / 89.6% / 23-of-24 for 90 MB more, so INT4's saving buys nothing this model can
+    /// afford to lose.
+    ///
+    /// INT8 (+0.19% / 97.9% / 24-of-24, 763 MB) is still worth asking for explicitly, because
+    /// INT5's 23-of-24 is roughly a 4% per-pass failure rate and that compounds over a
+    /// sequence of calls: about a 56% chance of at least one unparseable reply across 20
+    /// structured-output passes. Pass `.int8` when every reply has to parse; take the default
+    /// when replies are read rather than parsed.
+    public static let defaultQuantization: Quantization = .int5
 
     /// Load a pre-trained Qwen3.5 chat model from HuggingFace.
     ///
@@ -88,20 +111,25 @@ public final class Qwen35MLXChat: @unchecked Sendable {
     /// Model is loaded into MLX for GPU inference on Apple Silicon.
     ///
     /// - Parameters:
-    ///   - modelId: HuggingFace model ID (repo with int4/ and int8/ subdirs)
-    ///   - quantization: INT4 (404 MB) or INT8 (763 MB)
+    ///   - modelId: HuggingFace model ID (repo with int5/ and int8/ subdirs)
+    ///   - quantization: INT5 (494 MB, default) or INT8 (763 MB). INT4 (404 MB) resolves only
+    ///     against a local checkout — see `Quantization`.
     ///   - progressHandler: Optional callback for download/load progress
     public static func fromPretrained(
         modelId: String = defaultModelId,
-        quantization: Quantization = .int4,
+        quantization: Quantization = defaultQuantization,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
+        downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> Qwen35MLXChat {
+        let loadingCacheLimit = MLXCacheLimitCoordinator.shared.acquireDefault()
+        defer { loadingCacheLimit?.release() }
+
         let cacheDir = try cacheDir ?? HuggingFaceDownloader.getCacheDirectory(for: modelId)
         let variant = quantization.rawValue
 
-        // Download model files from variant subdirectory (int4/ or int8/)
+        // Download model files from variant subdirectory (int5/ or int8/)
         progressHandler?(0.05, "Downloading \(variant) model...")
         try await HuggingFaceDownloader.downloadWeights(
             modelId: modelId,
@@ -113,6 +141,7 @@ public final class Qwen35MLXChat: @unchecked Sendable {
                 "\(variant)/tokenizer_config.json",
             ],
             offlineMode: offlineMode,
+            downloadOptions: downloadOptions,
             progressHandler: { progress in
                 progressHandler?(progress * 0.5, "Downloading...")
             }
@@ -138,7 +167,7 @@ public final class Qwen35MLXChat: @unchecked Sendable {
 
         // Create model
         progressHandler?(0.6, "Creating model...")
-        let model = Qwen35MLXModel(config: config)
+        let model = withThrowawayRandomState { Qwen35MLXModel(config: config) }
 
         // Load weights
         progressHandler?(0.65, "Loading weights...")
@@ -157,6 +186,9 @@ public final class Qwen35MLXChat: @unchecked Sendable {
         directory: URL,
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> Qwen35MLXChat {
+        let loadingCacheLimit = MLXCacheLimitCoordinator.shared.acquireDefault()
+        defer { loadingCacheLimit?.release() }
+
         let config: Qwen3ChatConfig
         let configURL = directory.appendingPathComponent("config.json")
         if FileManager.default.fileExists(atPath: configURL.path) {
@@ -168,7 +200,7 @@ public final class Qwen35MLXChat: @unchecked Sendable {
         let tokenizer = ChatTokenizer()
         try tokenizer.load(from: directory)
 
-        let model = Qwen35MLXModel(config: config)
+        let model = withThrowawayRandomState { Qwen35MLXModel(config: config) }
         try Qwen35WeightLoader.loadWeights(
             into: model, from: directory,
             progressHandler: progressHandler)
@@ -209,6 +241,7 @@ public final class Qwen35MLXChat: @unchecked Sendable {
         messages: [ChatMessage],
         sampling: ChatSamplingConfig = .default
     ) throws -> String {
+        try sampling.requireNoResponseFormat(backend: "Qwen35MLXChat")
         resetState()
 
         let promptTokens = ChatTemplate.encode(
@@ -318,6 +351,7 @@ public final class Qwen35MLXChat: @unchecked Sendable {
         AsyncThrowingStream { continuation in
             Task {
                 do {
+                    try sampling.requireNoResponseFormat(backend: "Qwen35MLXChat")
                     self.resetState()
 
                     let promptTokens = ChatTemplate.encode(
@@ -423,6 +457,8 @@ extension Qwen35MLXChat: ModelMemoryManageable {
         guard _isLoaded else { return }
         model.clearParameters()
         state = .initial(config: config)
+        mlxCacheLimitLease?.release()
+        mlxCacheLimitLease = nil
         _isLoaded = false
     }
 

@@ -41,7 +41,7 @@ A textbook decoder-only transformer (no hybrid layers, no gating):
 
 ### MLX (Mac GPU)
 
-First-party exports (via `speech-models/export_mlx.py` → `mlx_lm.convert`), group size 64:
+First-party exports (via `mlx_lm.convert`), group size 64:
 
 | Repo | Quant | Bits/weight | Size |
 |------|-------|-------------|------|
@@ -53,6 +53,13 @@ First-party exports (via `speech-models/export_mlx.py` → `mlx_lm.convert`), gr
 Weights are safetensors with quantized linears (`weight` uint32, `scales`/`biases` bfloat16). The tied
 embedding is read directly as a pre-quantized table (`PreQuantizedEmbedding`), whose packed last
 dimension is `dimensions * bits / 32` — correct for 3/5/6-bit as well as 4/8-bit.
+
+Bit width and group size come from the checkpoint's `config.json` via `ChatQuantization`, which
+accepts every form the exports state them in: the flat `quantization_bits` /
+`quantization_group_size` fields first, then the nested `"quantization": {"bits", "group_size"}`
+object, then a `"quantization": "int5"` label (which names no group size), then INT4 / 64 for
+checkpoints that state nothing. Reading only one of those forms is what silently builds INT4
+layers for an int5 export.
 
 Key naming (HF `model.` prefix stripped on load):
 - Attention: `layers.{i}.self_attn.{q_proj, k_proj, v_proj, o_proj, q_norm, k_norm}`
@@ -103,10 +110,10 @@ assistant header is appended for generation.
 
 The forward pass is validated against the Python `mlx_lm` reference: for a fixed prompt
 it produces the **same next-token argmax and top-5 logits** before any generation is trusted
-(`Tests/Qwen3ChatTests/Qwen3DenseParityTests`). Each quant has its own reference (int4 → argmax 358,
+(`Tests/Qwen3ChatTests/E2EQwen3DenseParityTests`). Each quant has its own reference (int4 → argmax 358,
 int5 → argmax 1096 for tokens `[9707, 11, 1879, 0]`).
 
 ## Conversion
 
-- **MLX**: `speech-models/export_mlx.py --hf-path Qwen/Qwen3-4B-Instruct-2507 --q-bits {4,5}` —
-  quantizes via `mlx_lm.convert`. Publish with `speech-models/publish_mlx.py {4,5}`.
+- **MLX**: quantized from `Qwen/Qwen3-4B-Instruct-2507` with `mlx_lm.convert` at 4 and 5
+  bits.

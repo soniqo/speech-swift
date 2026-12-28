@@ -1,3 +1,4 @@
+import AudioCommon
 #if canImport(CoreML)
 import CoreML
 import Foundation
@@ -36,7 +37,7 @@ public final class SortformerStreamingSession {
     /// Thresholds used when snapshots binarize the confirmed-frame history.
     /// Adjustable per session so consumers can trade misses against false
     /// alarms without reloading the model.
-    public var binarization: DiarizationConfig = .default
+    public var binarization: DiarizationConfig = .sortformer
 
     /// PCM retained for mel extraction, with `pcmBaseSample` giving the
     /// absolute index of `pcm[0]`. Only the span still needed for the next
@@ -73,6 +74,7 @@ public final class SortformerStreamingSession {
         offlineMode: Bool = false,
         config: SortformerConfig = .streaming,
         computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> SortformerStreamingSession {
         let diarizer = try await SortformerDiarizer.fromPretrained(
@@ -81,6 +83,7 @@ public final class SortformerStreamingSession {
             offlineMode: offlineMode,
             config: config,
             computeUnits: computeUnits,
+            downloadOptions: downloadOptions,
             progressHandler: progressHandler)
         return diarizer.makeStreamingSession()
     }

@@ -18,8 +18,17 @@ public struct DiarizeCommand: ParsableCommand {
     @Option(name: .long, help: "Enrollment audio for target speaker extraction")
     public var targetSpeaker: String?
 
-    @Option(name: .long, help: "Diarization engine: pyannote (default), community1, or sortformer")
+    @Option(name: .long, help: "Diarization engine: pyannote (default), community1, sortformer, or nemotron3")
     public var engine: String = "pyannote"
+
+    @Option(name: .long, help: "Nemotron 3 backend: coreml (default) or mlx")
+    public var nemotron3Backend: String = "coreml"
+
+    @Option(name: .long, help: "Optional local Nemotron 3 bundle directory")
+    public var nemotron3Directory: String?
+
+    @Option(name: .long, help: "Nemotron 3 Core ML compute units: ane (default), cpu, gpu, or all")
+    public var nemotron3ComputeUnits: String = "ane"
 
     @Option(name: .long, help: "Sortformer variant: default (offline, ~125x RTF), balanced (faster first-load, ~hundreds-x RTF), or streaming (low-latency)")
     public var sortformerVariant: String = "default"
@@ -57,6 +66,15 @@ public struct DiarizeCommand: ParsableCommand {
     @Option(name: .long, help: "Minimum silence between segments in seconds (default 0.15)")
     public var minSilence: Float = 0.15
 
+    @Option(name: .long, help: "Minimum speech segment duration in seconds (default 0.3)")
+    public var minSpeech: Float = 0.3
+
+    @Option(name: .long, help: "Speaker activity onset threshold (default 0.5)")
+    public var onset: Float = 0.5
+
+    @Option(name: .long, help: "Speaker activity offset threshold (default: 0.5 for Sortformer and Nemotron 3; 0.3 for pyannote)")
+    public var offset: Float?
+
     @Option(name: .long, help: "Cosine distance threshold for speaker clustering (default 0.715, lower = fewer speakers)")
     public var clusterThreshold: Float = 0.715
 
@@ -70,7 +88,12 @@ public struct DiarizeCommand: ParsableCommand {
             let duration = formatDuration(audio.count, sampleRate: 16000)
             print("  Loaded \(audio.count) samples (\(duration)s)")
 
+            // Sortformer binarizes at NeMo's symmetric 0.5/0.5 by default; the
+            // pyannote pipeline keeps its tuned 0.3 hysteresis offset.
             let config = DiarizationConfig(
+                onset: onset,
+                offset: offset ?? ((engine == "sortformer" || engine == "nemotron3") ? 0.5 : 0.3),
+                minSpeechDuration: minSpeech,
                 minSilenceDuration: minSilence,
                 clusteringThreshold: clusterThreshold)
 
@@ -79,6 +102,12 @@ public struct DiarizeCommand: ParsableCommand {
                 try await runSortformer(audio: audio, config: config)
                 #else
                 print("Error: Sortformer requires CoreML (not available on this platform).")
+                #endif
+            } else if engine == "nemotron3" {
+                #if canImport(CoreML)
+                try await runNemotron3(audio: audio, config: config)
+                #else
+                print("Error: Nemotron 3 requires an Apple Silicon runtime.")
                 #endif
             } else if engine == "community1" {
                 #if canImport(CoreML)
@@ -89,12 +118,70 @@ public struct DiarizeCommand: ParsableCommand {
             } else if engine == "pyannote" {
                 try await runPyannote(audio: audio, config: config)
             } else {
-                print("Error: unknown engine '\(engine)'. Use 'pyannote', 'community1', or 'sortformer'.")
+                print("Error: unknown engine '\(engine)'. Use 'pyannote', 'community1', 'sortformer', or 'nemotron3'.")
             }
         }
     }
 
     #if canImport(CoreML)
+    private func runNemotron3(audio: [Float], config: DiarizationConfig) async throws {
+        if targetSpeaker != nil {
+            print("Warning: --target-speaker is not supported with Nemotron 3. Ignoring.")
+        }
+        let backend = nemotron3Backend.lowercased()
+        let diarizer: Nemotron3Diarizer
+        switch backend {
+        case "coreml":
+            let computeUnits: MLComputeUnits
+            switch nemotron3ComputeUnits.lowercased() {
+            case "ane", "cpuandneuralengine", "neuralengine":
+                computeUnits = .cpuAndNeuralEngine
+            case "cpu", "cpuonly":
+                computeUnits = .cpuOnly
+            case "gpu", "cpuandgpu":
+                computeUnits = .cpuAndGPU
+            case "all":
+                computeUnits = .all
+            default:
+                print("Error: unknown Nemotron 3 compute units '\(nemotron3ComputeUnits)'. Use 'ane', 'cpu', 'gpu', or 'all'.")
+                return
+            }
+            if let nemotron3Directory {
+                diarizer = try Nemotron3Diarizer.fromCoreMLDirectory(
+                    URL(fileURLWithPath: nemotron3Directory, isDirectory: true),
+                    computeUnits: computeUnits)
+            } else {
+                diarizer = try await Nemotron3Diarizer.fromCoreMLPretrained(
+                    computeUnits: computeUnits, progressHandler: reportProgress)
+            }
+        case "mlx":
+            if let nemotron3Directory {
+                diarizer = try Nemotron3Diarizer.fromMLXDirectory(
+                    URL(fileURLWithPath: nemotron3Directory, isDirectory: true))
+            } else {
+                diarizer = try await Nemotron3Diarizer.fromMLXPretrained(
+                    progressHandler: reportProgress)
+            }
+        default:
+            print("Error: unknown Nemotron 3 backend '\(nemotron3Backend)'. Use 'coreml' or 'mlx'.")
+            return
+        }
+
+        print("Running diarization (Nemotron 3 \(backend))...")
+        let start = Date()
+        var result = try diarizer.diarize(audio: audio, sampleRate: 16_000, config: config)
+        if vadFilter {
+            let vadModel = try await SileroVADModel.fromPretrained(
+                progressHandler: reportProgress)
+            let speech = vadModel.detectSpeech(audio: audio, sampleRate: 16_000)
+            result = Self.maskedToSpeech(result, speech: speech)
+        }
+        outputResult(result, elapsed: Date().timeIntervalSince(start))
+        if let scoreAgainst {
+            try scoreDER(result: result, refFile: scoreAgainst)
+        }
+    }
+
     private func runSortformer(audio: [Float], config: DiarizationConfig) async throws {
         if targetSpeaker != nil {
             print("Warning: --target-speaker is not supported with Sortformer (no speaker embeddings). Ignoring.")
@@ -134,7 +221,13 @@ public struct DiarizeCommand: ParsableCommand {
 
         print("Running diarization (Sortformer)...")
         let start = Date()
-        let result = diarizer.diarize(audio: audio, sampleRate: 16000, config: config)
+        var result = diarizer.diarize(audio: audio, sampleRate: 16000, config: config)
+        if vadFilter {
+            print("Applying Silero VAD filter...")
+            let vadModel = try await SileroVADModel.fromPretrained(progressHandler: reportProgress)
+            let speech = vadModel.detectSpeech(audio: audio, sampleRate: 16000)
+            result = Self.maskedToSpeech(result, speech: speech)
+        }
         let elapsed = Date().timeIntervalSince(start)
 
         outputResult(result, elapsed: elapsed)
@@ -142,6 +235,39 @@ public struct DiarizeCommand: ParsableCommand {
         if let refFile = scoreAgainst {
             try scoreDER(result: result, refFile: refFile)
         }
+    }
+
+    /// Keep only diarized segments that mostly overlap Silero speech regions,
+    /// trimmed to the speech bounds — the same rule the pyannote pipeline
+    /// applies when its VAD filter is enabled.
+    static func maskedToSpeech(
+        _ result: DiarizationResult, speech: [SpeechSegment]
+    ) -> DiarizationResult {
+        let minDuration: Float = 0.3
+        var kept: [DiarizedSegment] = []
+        for segment in result.segments {
+            var overlap: Float = 0
+            var trimStart = segment.endTime
+            var trimEnd = segment.startTime
+            for region in speech {
+                let s = max(segment.startTime, region.startTime)
+                let e = min(segment.endTime, region.endTime)
+                if s < e {
+                    overlap += e - s
+                    trimStart = min(trimStart, s)
+                    trimEnd = max(trimEnd, e)
+                }
+            }
+            guard segment.duration > 0,
+                  overlap / segment.duration >= 0.5,
+                  trimEnd - trimStart >= minDuration else { continue }
+            kept.append(DiarizedSegment(
+                startTime: trimStart, endTime: trimEnd, speakerId: segment.speakerId))
+        }
+        return DiarizationResult(
+            segments: kept,
+            numSpeakers: Set(kept.map(\.speakerId)).count,
+            speakerEmbeddings: result.speakerEmbeddings)
     }
 
     private func runCommunity1(audio: [Float]) async throws {

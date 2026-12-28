@@ -210,53 +210,6 @@ final class ForcedAlignerTests: XCTestCase {
         XCTAssertEqual(pairs.map { $0.cleaned }, ["Hello", "你", "好", "world"])
     }
 
-    func testTimestampCorrectionAlreadyMonotonic() {
-        let input = [1, 3, 5, 7, 9, 11]
-        let corrected = TimestampCorrection.enforceMonotonicity(input)
-        XCTAssertEqual(corrected, input)
-    }
-
-    func testTimestampCorrectionSingleOutOfOrder() {
-        let input = [1, 3, 2, 7, 9, 11]
-        let corrected = TimestampCorrection.enforceMonotonicity(input)
-
-        // Verify monotonicity
-        for i in 1..<corrected.count {
-            XCTAssertGreaterThanOrEqual(corrected[i], corrected[i - 1],
-                "Index \(i): \(corrected[i]) should be >= \(corrected[i-1])")
-        }
-    }
-
-    func testTimestampCorrectionAllSame() {
-        let input = [5, 5, 5, 5]
-        let corrected = TimestampCorrection.enforceMonotonicity(input)
-        // Should remain all 5 (monotonically non-decreasing)
-        XCTAssertEqual(corrected, [5, 5, 5, 5])
-    }
-
-    func testTimestampCorrectionDescending() {
-        let input = [10, 8, 6, 4, 2]
-        let corrected = TimestampCorrection.enforceMonotonicity(input)
-
-        // After LIS + correction, should be monotonically non-decreasing
-        for i in 1..<corrected.count {
-            XCTAssertGreaterThanOrEqual(corrected[i], corrected[i - 1])
-        }
-    }
-
-    func testLISBasic() {
-        let arr = [3, 1, 4, 1, 5, 9, 2, 6]
-        let positions = TimestampCorrection.longestIncreasingSubsequencePositions(arr)
-
-        // LIS should be length 4 or 5 (e.g., [1, 4, 5, 9] or [1, 4, 5, 6])
-        XCTAssertGreaterThanOrEqual(positions.count, 4)
-
-        // Values at LIS positions should be strictly increasing
-        for i in 1..<positions.count {
-            XCTAssertLessThan(arr[positions[i - 1]], arr[positions[i]])
-        }
-    }
-
     // MARK: - E2E Integration Test (requires model download)
 
     func testForcedAlignerE2E() async throws {
@@ -509,4 +462,62 @@ final class ForcedAlignerTests: XCTestCase {
         XCTAssertEqual(offset[1].startTime, 12.0)
         XCTAssertEqual(offset[1].endTime, 12.5)
     }
+
+    // MARK: - Saturation detection (no model download)
+
+    private func word(_ start: Float, _ end: Float) -> AlignedWord {
+        AlignedWord(text: "w", startTime: start, endTime: end)
+    }
+
+    /// A healthy monotonic alignment inside the audio has no saturation point.
+    func testFindFirstSaturationCleanAlignment() {
+        let aligned = (0..<20).map { word(Float($0), Float($0) + 0.8) }
+        let idx = Qwen3ForcedAligner.findFirstSaturation(
+            aligned, durationSec: 25, tolerance: 0.1, minSize: 5)
+        XCTAssertEqual(idx, aligned.count)
+    }
+
+    /// A word stamped past the end of the audio marks saturation at that word,
+    /// wherever it occurs — such an index is not a timestamp.
+    func testFindFirstSaturationPastAudioEnd() {
+        var aligned = (0..<10).map { word(Float($0), Float($0) + 0.5) }
+        aligned[6] = word(120.0, 120.4)
+        let idx = Qwen3ForcedAligner.findFirstSaturation(
+            aligned, durationSec: 30, tolerance: 0.1, minSize: 5)
+        XCTAssertEqual(idx, 6)
+    }
+
+    /// A plateau in the MIDDLE of the sequence is saturation too. The old
+    /// trailing-only walk missed exactly this shape on narrowband audio,
+    /// where the classify head collapses mid-call and recovers later.
+    func testFindFirstSaturationMidSequencePlateau() {
+        var aligned: [AlignedWord] = []
+        aligned += (0..<8).map { word(Float($0), Float($0) + 0.5) }
+        aligned += (0..<6).map { _ in word(9.0, 9.0) }          // stuck run
+        aligned += (0..<8).map { word(15 + Float($0), 15.5 + Float($0)) }
+        let idx = Qwen3ForcedAligner.findFirstSaturation(
+            aligned, durationSec: 60, tolerance: 0.1, minSize: 5)
+        XCTAssertEqual(idx, 8)
+    }
+
+    /// Runs shorter than `minSize` are legitimate fast speech, not saturation.
+    func testFindFirstSaturationShortRunNotFlagged() {
+        var aligned: [AlignedWord] = []
+        aligned += (0..<5).map { word(Float($0), Float($0) + 0.5) }
+        aligned += (0..<4).map { _ in word(6.0, 6.0) }          // below minSize
+        aligned += (0..<5).map { word(8 + Float($0), 8.5 + Float($0)) }
+        let idx = Qwen3ForcedAligner.findFirstSaturation(
+            aligned, durationSec: 30, tolerance: 0.1, minSize: 5)
+        XCTAssertEqual(idx, aligned.count)
+    }
+
+    /// Saturated from the very first word: index 0, so callers know there is
+    /// no reliable prefix to keep.
+    func testFindFirstSaturationFromFirstWord() {
+        let aligned = (0..<8).map { _ in word(3.0, 3.0) }
+        let idx = Qwen3ForcedAligner.findFirstSaturation(
+            aligned, durationSec: 30, tolerance: 0.1, minSize: 5)
+        XCTAssertEqual(idx, 0)
+    }
+
 }

@@ -7,6 +7,10 @@ import AudioCommon
 /// Lightweight (82M params) non-autoregressive TTS model.
 /// Supports 10 languages with 54 preset voices. Designed for iOS/iPad deployment.
 ///
+/// German is served by separate single-voice bundles (the kikiri-tts
+/// fine-tunes): load one with `fromPretrained(modelId: "aufklarer/Kokoro-82M-German-Martin-CoreML")`
+/// (or `…-Victoria-CoreML`) and synthesize with `language: "de"`.
+///
 /// Uses an end-to-end CoreML model (`kokoro_5s.mlmodelc`) that runs the full
 /// pipeline (BERT → duration → alignment → prosody → decoder) in one call.
 ///
@@ -18,6 +22,10 @@ public final class KokoroTTSModel {
 
     /// Default HuggingFace model ID.
     public static let defaultModelId = "aufklarer/Kokoro-82M-CoreML"
+    /// German voice bundles: one Kokoro checkpoint per voice, each with its
+    /// single `dm_martin` / `df_victoria` preset and `dict_de.json`.
+    public static let germanMartinModelId = "aufklarer/Kokoro-82M-German-Martin-CoreML"
+    public static let germanVictoriaModelId = "aufklarer/Kokoro-82M-German-Victoria-CoreML"
     /// Default voice preset.
     public static let defaultVoice = "af_heart"
     /// Output sample rate.
@@ -39,21 +47,64 @@ public final class KokoroTTSModel {
 
     // MARK: - Synthesis
 
+    /// Input slots of the end-to-end graph (`input_ids` is `[1, 128]`).
+    static let inputSlots = 128
+    /// Token budget per chunk, as in speech-core's 5.0 s Kokoro profile. The
+    /// packed-LSTM models speak at upstream Kokoro's rate, about 10.5 phoneme
+    /// tokens per second, so a chunk this size stays inside the 5 s graph at
+    /// speed 1; the earlier 72 overflowed and split-and-retried.
+    static let chunkTokenBudget = 56
+    /// No chunk grows past this many tokens, the hard cap of the same
+    /// speech-core profile. A merged chunk near the 128-token input would
+    /// overrun the 5 s graph at this speech rate and render twice.
+    static let chunkTokenHardCap = 64
+    /// A last chunk shorter than this merges into the previous one when the
+    /// hard cap allows it; very short utterances render unreliably.
+    static let minTailTokens = 12
+    /// Pieces of an overflow retry never go below this many tokens.
+    static let minRetryTokens = 6
+    /// How many times one chunk may be split again after an overflow.
+    static let maxRetryDepth = 4
+    /// The last 200 ms of the bounded graph's output window are not trusted,
+    /// as in speech-core: speech reaching into them means the chunk was too
+    /// long and is split and rendered again.
+    static let outputTailGuardSamples = 4800
+
     /// Synthesize speech from text.
+    ///
+    /// The text is split using a budget of 56 phoneme tokens at normal
+    /// speed and a smaller budget at slower speeds. Splits prefer sentence
+    /// ends, then clauses, then words. Each chunk renders in one call and the
+    /// audio is concatenated, so short text is a single call. A chunk whose
+    /// speech would still overrun the graph's output window is split again
+    /// and rendered as two pieces.
     public func synthesize(
         text: String,
         voice: String = "af_heart",
         language: String = "en",
         speed: Float = 1.0
     ) throws -> [Float] {
+        var audio: [Float] = []
+        try synthesizeChunks(text: text, voice: voice, language: language, speed: speed) { samples, _ in
+            audio.append(contentsOf: samples)
+        }
+        return audio
+    }
+
+    /// Renders `text` chunk by chunk and hands each piece's audio to
+    /// `onChunk` as soon as it is ready. Exactly one call, the last, has
+    /// `isFinal` set; text with nothing to speak yields one empty final piece.
+    func synthesizeChunks(
+        text: String,
+        voice: String,
+        language: String,
+        speed: Float,
+        onChunk: ([Float], Bool) throws -> Void
+    ) throws {
         guard _isLoaded, let network else {
             throw AudioModelError.inferenceFailed(
                 operation: "kokoro-synthesize", reason: "Model not loaded")
         }
-
-        let tokenIds = phonemizer.tokenize(text, maxLength: config.maxPhonemeLength, language: language)
-        let tokenCount = min(tokenIds.count, 128)
-
         guard let styleVector = voiceEmbeddings[voice] else {
             let available = Array(voiceEmbeddings.keys).sorted().prefix(5)
             throw AudioModelError.voiceNotFound(
@@ -61,7 +112,120 @@ public final class KokoroTTSModel {
                 searchPath: "Available: \(available.joined(separator: ", "))...")
         }
 
-        let padTo = 128
+        // Packing measures many overlapping candidates and rendering needs the
+        // ids of the pieces it kept; phonemize each piece of text once.
+        var tokenCache: [String: [Int]] = [:]
+        let tokenIds: (String) -> [Int] = { piece in
+            if let ids = tokenCache[piece] { return ids }
+            let ids = self.phonemizer.tokenize(piece, maxLength: .max, language: language)
+            tokenCache[piece] = ids
+            return ids
+        }
+        // Chunk up front, as speech-core does. Text within the budget is one
+        // chunk and renders in one call; rendering longer text whole first
+        // would only overrun the 5 s window and cost a discarded pass.
+        let chunks = Self.chunkPlan(
+            text, countTokens: { tokenIds($0).count }, speed: speed,
+            capacity: min(config.maxPhonemeLength, Self.inputSlots))
+
+        guard !chunks.isEmpty else {
+            try onChunk([], true)
+            return
+        }
+        var emitted = false
+        for (index, chunk) in chunks.enumerated() {
+            // An overflow retry can turn one chunk into several pieces; they
+            // come back together, so the final piece is known when emitted.
+            let pieces = try renderChunk(
+                chunk, network: network, style: styleVector, speed: speed,
+                tokenIds: tokenIds, depth: 0, standalone: chunks.count == 1)
+            for (pieceIndex, var piece) in pieces.enumerated() {
+                // A short fade-in keeps the seam between pieces click-free.
+                if emitted { fadeIn(&piece) }
+                let isFinal = index == chunks.count - 1 && pieceIndex == pieces.count - 1
+                try onChunk(piece, isFinal)
+                emitted = true
+            }
+        }
+    }
+
+    /// Pack for the graph's fixed time window. Slower speech needs fewer
+    /// tokens per pass, including when merging a short final chunk.
+    static func chunkPlan(
+        _ text: String,
+        countTokens: (String) -> Int,
+        speed: Float = 1,
+        capacity: Int = inputSlots
+    ) -> [String] {
+        let scale = speed > 0 && speed < 1 ? speed : 1
+        let budget = max(minTailTokens, Int(Float(chunkTokenBudget) * scale))
+        let hardCap = max(budget, Int(Float(chunkTokenHardCap) * scale))
+        return KokoroTextChunker.chunk(
+            text, countTokens: countTokens, maxTokens: min(budget, capacity),
+            hardCapTokens: min(hardCap, capacity), minTailTokens: minTailTokens,
+            maxWordTokens: min(chunkTokenBudget, capacity))
+    }
+
+    /// Renders one chunk, splitting it again while its speech would overrun
+    /// the graph's output window.
+    private func renderChunk(
+        _ text: String,
+        network: KokoroNetwork,
+        style: [Float],
+        speed: Float,
+        tokenIds: (String) -> [Int],
+        depth: Int,
+        standalone: Bool = false
+    ) throws -> [[Float]] {
+        let ids = tokenIds(text)
+        let capacity = min(config.maxPhonemeLength, Self.inputSlots)
+        var unsplit: [Float]?
+        if ids.count <= capacity {
+            let modelIds = Self.modelTokenIds(ids, standalone: standalone)
+            let pass = try runModel(tokenIds: modelIds, network: network, style: style, speed: speed)
+            if !pass.overran { return [pass.audio] }
+            unsplit = pass.audio
+        }
+        if depth < Self.maxRetryDepth, ids.count > Self.minRetryTokens * 2 {
+            let pieces = KokoroTextChunker.splitForRetry(
+                text, countTokens: { tokenIds($0).count },
+                minTokens: Self.minRetryTokens, maxTokens: ids.count - 1)
+            if pieces.count == 2 {
+                AudioLog.inference.info("Kokoro: splitting a \(ids.count)-token chunk that overran the output window")
+                return try pieces.flatMap {
+                    try renderChunk(
+                        $0, network: network, style: style, speed: speed,
+                        tokenIds: tokenIds, depth: depth + 1)
+                }
+            }
+        }
+        // No safe split exists: keep what one bounded pass produces.
+        if let unsplit { return [unsplit] }
+        let clipped = Array(ids.prefix(capacity - 1)) + [phonemizer.eosId]
+        return [try runModel(tokenIds: clipped, network: network, style: style, speed: speed).audio]
+    }
+
+    /// Preserve the Core ML model's historical input for standalone prompts
+    /// with up to four phoneme or punctuation tokens. These very short
+    /// prompts can contain extra spoken sounds with the reference boundaries.
+    static func modelTokenIds(_ ids: [Int], standalone: Bool) -> [Int] {
+        guard standalone, (3...6).contains(ids.count) else { return ids }
+        var result = ids
+        result[0] = 1
+        result[result.count - 1] = 2
+        return result
+    }
+
+    /// One pass of the end-to-end graph. `overran` is set when the predicted
+    /// speech reaches the untrusted tail of the output window.
+    private func runModel(
+        tokenIds: [Int],
+        network: KokoroNetwork,
+        style styleVector: [Float],
+        speed: Float
+    ) throws -> (audio: [Float], overran: Bool) {
+        let padTo = Self.inputSlots
+        let tokenCount = min(tokenIds.count, padTo)
         let paddedIds = phonemizer.pad(Array(tokenIds.prefix(padTo)), to: padTo)
 
         let inputIds = try createInt32Array(shape: [1, padTo], values: paddedIds.map { Int32($0) })
@@ -73,8 +237,11 @@ public final class KokoroTTSModel {
         let result = try network.predictE2E(inputIds: inputIds, attentionMask: maskArray, refS: refS, speed: speedArray)
         let elapsed = CFAbsoluteTimeGetCurrent() - t0
 
-        let validSamples = min(result.audioLengthSamples, result.audio.count)
-        guard validSamples > 0 else { return [] }
+        let outputCapacity = result.audio.count
+        let overran = outputCapacity > Self.outputTailGuardSamples
+            && result.audioLengthSamples > outputCapacity - Self.outputTailGuardSamples
+        let validSamples = min(result.audioLengthSamples, outputCapacity)
+        guard validSamples > 0 else { return ([], overran) }
 
         var audio = [Float](repeating: 0, count: validSamples)
         if result.audio.dataType == .float16 {
@@ -97,9 +264,11 @@ public final class KokoroTTSModel {
         // artifacts are often a single 10–20 ms spike with low surrounding
         // energy, so a tight short window otherwise mistakes them for
         // speech. Real speech tails consistently above ~0.03 RMS over a
-        // 50 ms span; isolated artifact spikes don't.
+        // 50 ms span; isolated artifact spikes don't. Soft word endings
+        // (German "Tisch", "Hamburg") fall under 0.030, so the floor is 0.015;
+        // lower values only keep more tail.
         let win = max(1, Int(0.050 * Double(config.sampleRate)))
-        let silenceRMS: Float = 0.030
+        let silenceRMS: Float = 0.015
         var speechEnd = validSamples
         var i = validSamples - win
         while i > 0 {
@@ -124,16 +293,44 @@ public final class KokoroTTSModel {
                 audio[start + k] *= gain
             }
         }
+        // The vocoder is not bounded to +-1: the packed-LSTM models occasionally
+        // overshoot by a few percent. Clamp so callers get valid float PCM.
+        for k in 0..<speechEnd { audio[k] = min(1, max(-1, audio[k])) }
 
         let duration = Double(validSamples) / Double(config.sampleRate)
         let elapsedMs = elapsed * 1000
         AudioLog.inference.info("Kokoro E2E: \(tokenCount) tokens → \(validSamples) samples (\(String(format: "%.1f", duration))s) in \(String(format: "%.0f", elapsedMs))ms")
-        return audio
+        return (audio, overran)
+    }
+
+    /// 5 ms linear fade-in at the start of a piece that follows another.
+    private func fadeIn(_ audio: inout [Float]) {
+        let count = min(audio.count, config.sampleRate / 200)
+        guard count >= 2 else { return }
+        for i in 0..<count { audio[i] *= Float(i) / Float(count) }
     }
 
     /// List available voice presets.
     public var availableVoices: [String] {
         Array(voiceEmbeddings.keys).sorted()
+    }
+
+    /// Registers custom `word -> IPA` pronunciations for proper nouns missing from
+    /// the shipped dictionaries. Resolved ahead of the bundled dictionaries, suffix
+    /// stemming, and the neural G2P fallback.
+    ///
+    /// Keys are matched lowercased and must be single words — a key containing a
+    /// space, hyphen, or apostrophe is never looked up, because text is split on
+    /// punctuation before resolution. The IPA must use symbols from the model
+    /// vocabulary; anything else is dropped at tokenization.
+    ///
+    /// Entries apply to English only. Passing `language:` zh, ja, it, fr, es, pt,
+    /// or hi to `synthesize` selects a phonemizer that never sees them.
+    ///
+    /// The lookup is unlocked, so register entries before `synthesize` starts
+    /// running concurrently on this instance.
+    public func addPronunciations(_ entries: [String: String]) {
+        phonemizer.addPronunciations(entries)
     }
 
     // MARK: - Helpers
@@ -155,8 +352,13 @@ public final class KokoroTTSModel {
     // MARK: - Warmup
 
     /// Warm up CoreML model by running a dummy inference.
+    ///
+    /// A model's first prediction is several times slower than the ones after
+    /// it. `fromPretrained` calls this before returning unless `warmUp` is
+    /// false; a model loaded that way can be warmed up here later.
     public func warmUp() throws {
-        _ = try? synthesize(text: "hello", voice: availableVoices.first ?? "af_heart")
+        let voice = voiceEmbeddings[Self.defaultVoice] != nil ? Self.defaultVoice : (availableVoices.first ?? Self.defaultVoice)
+        _ = try? synthesize(text: "hello", voice: voice)
     }
 
     // MARK: - Model Loading
@@ -167,12 +369,17 @@ public final class KokoroTTSModel {
     ///   Defaults to `.all` (Neural Engine preferred). Pass `.cpuAndGPU` to bypass
     ///   the Neural Engine — useful as a fallback on platforms where the ANE
     ///   compiler produces incorrect output for this model.
+    /// - Parameter warmUp: Run one short synthesis before returning, so the
+    ///   first call is as fast as later ones. Pass `false` to load without it,
+    ///   for example when the model is only being downloaded.
     public static func fromPretrained(
         modelId: String = defaultModelId,
         voice: String = defaultVoice,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
         computeUnits: MLComputeUnits = .all,
+        downloadOptions: DownloadOptions = .init(),
+        warmUp: Bool = true,
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> KokoroTTSModel {
         AudioLog.modelLoading.info("Loading Kokoro model: \(modelId)")
@@ -192,9 +399,11 @@ public final class KokoroTTSModel {
                 "g2p_vocab.json",
                 "us_gold.json",
                 "us_silver.json",
+                "dict_de.json",
                 "voices/*.json",
             ],
-            offlineMode: offlineMode
+            offlineMode: offlineMode,
+            downloadOptions: downloadOptions
         ) { fraction in
             progressHandler?(fraction * 0.7, "Downloading model...")
         }
@@ -207,6 +416,7 @@ public final class KokoroTTSModel {
         }
         let phonemizer = try KokoroPhonemizer.loadVocab(from: vocabURL)
         try phonemizer.loadDictionaries(from: cacheDir)
+        try phonemizer.loadGermanDictionary(from: cacheDir)
 
         // Load G2P models
         progressHandler?(0.76, "Loading G2P models...")
@@ -240,12 +450,20 @@ public final class KokoroTTSModel {
         let network = try KokoroNetwork(directory: cacheDir, computeUnits: computeUnits)
         AudioLog.modelLoading.debug("Loaded Kokoro E2E model")
 
-        progressHandler?(1.0, "Model loaded")
-        AudioLog.modelLoading.info("Kokoro model loaded successfully")
-
-        return KokoroTTSModel(
+        let model = KokoroTTSModel(
             config: .default, network: network,
             phonemizer: phonemizer, voiceEmbeddings: voiceEmbeddings)
+
+        // The first prediction pays CoreML's one-time setup; take it here
+        // rather than on the caller's first reply.
+        if warmUp {
+            progressHandler?(0.95, "Warming up...")
+            try model.warmUp()
+        }
+
+        progressHandler?(1.0, "Model loaded")
+        AudioLog.modelLoading.info("Kokoro model loaded successfully")
+        return model
     }
 
     /// Load voice embedding from JSON file.

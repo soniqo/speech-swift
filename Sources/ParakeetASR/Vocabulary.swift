@@ -9,6 +9,13 @@ public struct ParakeetVocabulary: Sendable {
     /// Mapping from token ID to token string.
     private let idToToken: [Int: String]
 
+    /// Token IDs used for model control rather than transcript text.
+    ///
+    /// Parakeet's tokenizer interleaves plain digit tokens with control tokens, so token IDs
+    /// cannot be classified using a numeric boundary. Special tokens use angle-bracket syntax
+    /// (`<unk>`, `<pad>`, `<|pnc|>`, `<|en|>`, and similar).
+    private let specialTokenIds: Set<Int>
+
     /// Number of tokens in the vocabulary (excluding blank).
     public var count: Int { idToToken.count }
 
@@ -21,7 +28,22 @@ public struct ParakeetVocabulary: Sendable {
     /// Initialize from a pre-loaded dictionary.
     public init(idToToken: [Int: String]) {
         self.idToToken = idToToken
+        self.specialTokenIds = Self.extractSpecialTokenIds(from: idToToken)
         self.languageTagIds = Self.extractLanguageTags(from: idToToken)
+    }
+
+    /// Whether an emitted token belongs in transcript text.
+    ///
+    /// Unknown IDs are excluded as well: a model/vocabulary mismatch should not contribute an
+    /// undecodable token or confidence score to the returned transcription.
+    func isTextToken(_ id: Int) -> Bool {
+        idToToken[id] != nil && !specialTokenIds.contains(id)
+    }
+
+    private static func extractSpecialTokenIds(from idToToken: [Int: String]) -> Set<Int> {
+        Set(idToToken.compactMap { id, token in
+            token.hasPrefix("<") && token.hasSuffix(">") ? id : nil
+        })
     }
 
     /// Pull `<|xx|>` language tags out of the vocab. Control tokens (`<|pnc|>`, `<|emo:...|>`,
@@ -96,14 +118,80 @@ public struct ParakeetVocabulary: Sendable {
     ///
     /// Groups consecutive tokens into words using SentencePiece `▁` boundaries.
     /// Each word's confidence is exp(mean log-prob of its tokens), clamped to 0–1.
-    public func decodeWords(_ tokenIds: [Int], logProbs: [Float]) -> [WordConfidence] {
-        guard tokenIds.count == logProbs.count else {
-            return [WordConfidence(word: decode(tokenIds), confidence: 0)]
-        }
+    /// When `tokenStartTimes` (one absolute start time in seconds per token) and
+    /// `frameDuration` (seconds one token's emission frame spans) are given, each
+    /// word also carries `startTime` (its first token's start) and `endTime` (its
+    /// last token's start plus `frameDuration`). If either is missing, or the
+    /// start times do not match the tokens one to one, all times are nil.
+    public func decodeWords(
+        _ tokenIds: [Int], logProbs: [Float],
+        tokenStartTimes: [Double]? = nil, frameDuration: Double? = nil
+    ) -> [WordConfidence] {
+        let ends = frameDuration.flatMap { duration in tokenStartTimes?.map { $0 + duration } }
+        return decodeTimedWords(
+            tokenIds, logProbs: logProbs, starts: tokenStartTimes, ends: ends,
+            punctuationUsesPreviousEnd: false).map(\.value)
+    }
 
-        var words = [WordConfidence]()
+    /// Decode words with absolute token start and predicted end times.
+    /// Punctuation attached to a word keeps the preceding text token's end.
+    /// Missing or mismatched timing arrays omit all word times.
+    func decodeWordsWithTokenTimes(
+        _ tokenIds: [Int], logProbs: [Float],
+        tokenStartTimes: [Double]?, tokenEndTimes: [Double]?
+    ) -> [WordConfidence] {
+        decodeWordDetailsWithTokenTimes(
+            tokenIds, logProbs: logProbs,
+            tokenStartTimes: tokenStartTimes, tokenEndTimes: tokenEndTimes).map(\.value)
+    }
+
+    /// Keep the emitted token probabilities with each word so window merging
+    /// can calculate confidence from the retained transcript alone.
+    func decodeWordDetailsWithTokenTimes(
+        _ tokenIds: [Int], logProbs: [Float],
+        tokenStartTimes: [Double]?, tokenEndTimes: [Double]?
+    ) -> [ParakeetDecodedWord] {
+        decodeTimedWords(
+            tokenIds, logProbs: logProbs, starts: tokenStartTimes, ends: tokenEndTimes,
+            punctuationUsesPreviousEnd: true)
+    }
+
+    private func decodeTimedWords(
+        _ tokenIds: [Int], logProbs: [Float], starts: [Double]?, ends: [Double]?,
+        punctuationUsesPreviousEnd: Bool
+    ) -> [ParakeetDecodedWord] {
+        guard tokenIds.count == logProbs.count else {
+            return [ParakeetDecodedWord(
+                value: WordConfidence(word: decode(tokenIds), confidence: 0), tokenLogProbs: [])]
+        }
+        let timed = starts?.count == tokenIds.count && ends?.count == tokenIds.count
+        let starts = timed ? starts : nil
+        let ends = timed ? ends : nil
+
+        var words = [ParakeetDecodedWord]()
         var currentWord = ""
         var currentLogProbs = [Float]()
+        var firstStart: Double?
+        var lastEnd: Double?
+
+        func flush() {
+            let meanLP = currentLogProbs.reduce(0, +) / Float(currentLogProbs.count)
+            var startTime: Double?
+            var endTime: Double?
+            if let firstStart, let lastEnd {
+                startTime = firstStart
+                endTime = lastEnd
+            }
+            words.append(ParakeetDecodedWord(
+                value: WordConfidence(
+                    word: currentWord, confidence: min(1.0, exp(meanLP)),
+                    startTime: startTime, endTime: endTime),
+                tokenLogProbs: currentLogProbs))
+            currentWord = ""
+            currentLogProbs = []
+            firstStart = nil
+            lastEnd = nil
+        }
 
         for (i, id) in tokenIds.enumerated() {
             guard let token = idToToken[id] else { continue }
@@ -112,23 +200,33 @@ public struct ParakeetVocabulary: Sendable {
             let text = token.replacingOccurrences(of: "\u{2581}", with: "")
 
             if startsNewWord && !currentWord.isEmpty {
-                // Flush previous word
-                let meanLP = currentLogProbs.reduce(0, +) / Float(currentLogProbs.count)
-                words.append(WordConfidence(word: currentWord, confidence: min(1.0, exp(meanLP))))
-                currentWord = ""
-                currentLogProbs = []
+                flush()
             }
 
             currentWord += text
             currentLogProbs.append(logProbs[i])
+            if let starts, let ends {
+                if firstStart == nil { firstStart = starts[i] }
+                let attachedPunctuation = punctuationUsesPreviousEnd && !startsNewWord && lastEnd != nil
+                    && text.unicodeScalars.first.map(CharacterSet.punctuationCharacters.contains) == true
+                if !attachedPunctuation { lastEnd = ends[i] }
+            }
         }
 
-        // Flush last word
         if !currentWord.isEmpty {
-            let meanLP = currentLogProbs.reduce(0, +) / Float(currentLogProbs.count)
-            words.append(WordConfidence(word: currentWord, confidence: min(1.0, exp(meanLP))))
+            flush()
         }
 
         return words
+    }
+}
+
+struct ParakeetDecodedWord {
+    let value: WordConfidence
+    let tokenLogProbs: [Float]
+
+    var midpoint: Double {
+        let start = value.startTime ?? 0
+        return (start + (value.endTime ?? start)) / 2
     }
 }

@@ -18,7 +18,43 @@ final class SortformerTests: XCTestCase {
         XCTAssertEqual(config.maxSpeakers, 4)
         XCTAssertEqual(config.subsamplingFactor, 8)
         XCTAssertEqual(config.onset, 0.5, accuracy: 0.001)
-        XCTAssertEqual(config.offset, 0.3, accuracy: 0.001)
+        // NeMo parity: symmetric 0.5/0.5 binarization thresholds.
+        XCTAssertEqual(config.offset, 0.5, accuracy: 0.001)
+        XCTAssertEqual(config.predictionSubsamplingFactor, 8)
+    }
+
+    func testNemotron3OfflineConfig() {
+        let config = SortformerConfig.nemotron3Offline
+        XCTAssertEqual(config.spkcacheLen, 264)
+        XCTAssertEqual(config.fifoLen, 40)
+        XCTAssertEqual(config.chunkLenSeconds, 340)
+        XCTAssertEqual(config.rightContextSeconds, 40)
+        XCTAssertEqual(config.spkcacheUpdatePeriod, 300)
+        XCTAssertEqual(config.maxSpeakers, 8)
+        XCTAssertEqual(config.subsamplingFactor, 8)
+        XCTAssertEqual(config.predictionSubsamplingFactor, 1)
+        XCTAssertEqual(config.coreMLInputFrames, 3_040)
+    }
+
+    func testNemotron3BinarizationUsesTenMillisecondFrames() {
+        let config = SortformerConfig.nemotron3Offline
+        var probabilities = [Float](repeating: 0, count: 100 * config.maxSpeakers)
+        for frame in 10..<50 {
+            probabilities[frame * config.maxSpeakers] = 0.9
+        }
+        let segments = SortformerDiarizer.binarize(
+            probs: probabilities,
+            frameCount: 100,
+            audioDuration: 1,
+            config: config,
+            thresholds: DiarizationConfig(
+                onset: 0.5,
+                offset: 0.5,
+                minSpeechDuration: 0,
+                minSilenceDuration: 0))
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].startTime, 0.1, accuracy: 0.011)
+        XCTAssertEqual(segments[0].endTime, 0.5, accuracy: 0.011)
     }
 
     func testCustomConfig() {
@@ -107,6 +143,43 @@ final class SortformerTests: XCTestCase {
         // 440Hz maps to mel bin ~20-30 (out of 128), should be in lower half
         XCTAssertLessThan(maxBin, 64,
                           "440Hz peak should be in the lower half of mel bins (got bin \(maxBin))")
+    }
+
+    func testMelFilterbankUsesSlaneyScale() {
+        // The checkpoint is trained on librosa-default (Slaney) mel bins:
+        // linear below 1 kHz, logarithmic above. The HTK formula places a
+        // 500 Hz tone ~6 bins higher, which is the regression this guards.
+        let extractor = SortformerMelExtractor()
+        let toneHz: Float = 500.0
+        let audio = (0..<16000).map { i in
+            sinf(2.0 * Float.pi * toneHz * Float(i) / 16000.0) * 0.5
+        }
+        let (melSpec, nFrames) = extractor.extract(audio)
+        XCTAssertGreaterThan(nFrames, 10)
+
+        // Use a mid frame to avoid edge padding effects.
+        let frame = nFrames / 2
+        var maxBin = 0
+        var maxEnergy: Float = -.infinity
+        for b in 0..<128 where melSpec[frame * 128 + b] > maxEnergy {
+            maxEnergy = melSpec[frame * 128 + b]
+            maxBin = b
+        }
+
+        // Expected bin under the Slaney scale: centers are linearly spaced in
+        // mel between mel(0) and mel(8000) with 130 edge points.
+        func hzToMelSlaney(_ hz: Float) -> Float {
+            let fSp: Float = 200.0 / 3.0
+            let minLogHz: Float = 1000.0
+            let logStep = logf(6.4) / 27.0
+            return hz >= minLogHz
+                ? minLogHz / fSp + logf(hz / minLogHz) / logStep
+                : hz / fSp
+        }
+        let melMax = hzToMelSlaney(8000)
+        let expected = Int((hzToMelSlaney(toneHz) / melMax * 129).rounded()) - 1
+        XCTAssertLessThanOrEqual(abs(maxBin - expected), 1,
+                                 "500 Hz peak should sit at Slaney bin \(expected), got \(maxBin)")
     }
 
     // MARK: - Binarization Tests (reuses PowersetDecoder.binarize)

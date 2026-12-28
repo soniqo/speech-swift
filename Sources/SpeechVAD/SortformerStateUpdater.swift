@@ -75,11 +75,20 @@ public struct SortformerStreamingState: Sendable {
 ///   2. Folds silence frames into a running mean (acoustic anchor).
 ///   3. Compresses the spkcache via log-score top-K so the most distinctive
 ///      frame per speaker survives, not the most recent one.
-struct SortformerStateUpdater {
+package struct SortformerStateUpdater {
     let config: SortformerConfig
+    /// Nemotron 3 uses a trained silence anchor during cache compression;
+    /// classic Sortformer estimates the anchor from observed quiet frames.
+    let learnedSilenceEmbedding: [Float]?
 
-    init(config: SortformerConfig) {
+    init(config: SortformerConfig, learnedSilenceEmbedding: [Float]? = nil) {
         self.config = config
+        if let learnedSilenceEmbedding,
+           learnedSilenceEmbedding.count == config.fcDModel {
+            self.learnedSilenceEmbedding = learnedSilenceEmbedding
+        } else {
+            self.learnedSilenceEmbedding = nil
+        }
     }
 
     /// Result of one streaming update — the per-chunk predictions in the
@@ -218,6 +227,7 @@ struct SortformerStateUpdater {
         preds: [Float],
         frameCount: Int
     ) {
+        guard learnedSilenceEmbedding == nil else { return }
         let dim = config.fcDModel
         let numSpeakers = config.maxSpeakers
         let silenceThreshold = config.silenceThreshold
@@ -243,6 +253,20 @@ struct SortformerStateUpdater {
     }
 
     // MARK: - Spkcache compression
+
+    package static func compressSpeakerCache(
+        embeddings: [Float], probabilities: [Float], frameCount: Int,
+        silenceEmbedding: [Float], configuration: SortformerConfig
+    ) -> (embeddings: [Float], probabilities: [Float]) {
+        let updater = SortformerStateUpdater(
+            config: configuration, learnedSilenceEmbedding: silenceEmbedding)
+        var state = SortformerStreamingState(config: configuration)
+        state.spkcache = embeddings
+        state.spkcacheLength = frameCount
+        state.spkcachePreds = probabilities
+        updater.compressSpkcache(state: &state)
+        return (state.spkcache, state.spkcachePreds ?? probabilities)
+    }
 
     /// Compress spkcache from `state.spkcacheLength` rows down to
     /// `config.spkcacheLen` by keeping the most distinctive frame per speaker.
@@ -294,6 +318,7 @@ struct SortformerStateUpdater {
         let (indices, disabled) = topKIndices(
             scores: scores, frameCount: totalFrames, k: spkcacheCapacity)
 
+        let silenceEmbedding = learnedSilenceEmbedding ?? state.meanSilenceEmbedding
         var newSpkcache = [Float](repeating: 0, count: spkcacheCapacity * dim)
         var newPreds = [Float](repeating: 0, count: spkcacheCapacity * numSpeakers)
 
@@ -301,7 +326,7 @@ struct SortformerStateUpdater {
             if disabled[i] {
                 // Fill with running silence profile.
                 for d in 0..<dim {
-                    newSpkcache[i * dim + d] = state.meanSilenceEmbedding[d]
+                    newSpkcache[i * dim + d] = silenceEmbedding[d]
                 }
                 // Predictions left at zero.
             } else if frameIdx < currentLen {

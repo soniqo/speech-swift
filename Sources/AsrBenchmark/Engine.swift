@@ -4,6 +4,11 @@ import Foundation
 public struct Timings: Sendable {
     public var elapsed: Double       // synthesis time in seconds
     public var audioDuration: Double // input audio duration in seconds
+    public var firstTokenSeconds: Double? = nil
+    public var firstTokenAudioSeconds: Double? = nil
+    public var frameLatencyP50Seconds: Double? = nil
+    public var frameLatencyP95Seconds: Double? = nil
+    public var flushSeconds: Double? = nil
 
     public var rtf: Double { elapsed / max(audioDuration, 1e-6) }
 }
@@ -33,6 +38,9 @@ public protocol BenchEngine: AnyObject, Sendable {
 }
 
 public enum EngineID: String, CaseIterable, Sendable {
+    case kyutaiMLXFP16 = "kyutai-stt-mlx-fp16"
+    case kyutaiMLXInt4 = "kyutai-stt-mlx-int4"
+    case kyutaiMLXInt8 = "kyutai-stt-mlx-int8"
     case cohereMLXFP16 = "cohere-transcribe-mlx-fp16"
     case cohereMLXInt5 = "cohere-transcribe-mlx-int5"
     case cohereMLXInt8 = "cohere-transcribe-mlx-int8"
@@ -43,6 +51,7 @@ public enum EngineID: String, CaseIterable, Sendable {
     case qwen3MLX17b4bit = "qwen3-mlx-1.7b-4bit"
     case qwen3MLX17b5bit = "qwen3-mlx-1.7b-5bit"
     case qwen3MLX17b8bit = "qwen3-mlx-1.7b-8bit"
+    case orukFourier2bMLX8bit = "oruk-fourier-2b-mlx-8bit"
     case parakeet = "parakeet"
     case nemotron = "nemotron"
     case nemotronMLXInt5 = "nemotron-mlx-int5"
@@ -66,6 +75,9 @@ public enum EngineID: String, CaseIterable, Sendable {
 
     public func make() -> BenchEngine {
         switch self {
+        case .kyutaiMLXFP16: return KyutaiSTTEngine(variant: .fp16)
+        case .kyutaiMLXInt4: return KyutaiSTTEngine(variant: .int4)
+        case .kyutaiMLXInt8: return KyutaiSTTEngine(variant: .int8)
         case .cohereMLXFP16: return CohereTranscribeMLXEngine(variant: .fp16)
         case .cohereMLXInt5: return CohereTranscribeMLXEngine(variant: .int5)
         case .cohereMLXInt8: return CohereTranscribeMLXEngine(variant: .int8)
@@ -76,6 +88,7 @@ public enum EngineID: String, CaseIterable, Sendable {
         case .qwen3MLX17b4bit: return Qwen3MLXEngine(size: "1.7B", bits: 4)
         case .qwen3MLX17b5bit: return Qwen3MLXEngine(size: "1.7B", bits: 5)
         case .qwen3MLX17b8bit: return Qwen3MLXEngine(size: "1.7B", bits: 8)
+        case .orukFourier2bMLX8bit: return Qwen3MLXEngine.orukFourier2B()
         case .parakeet: return ParakeetEngine()
         case .nemotron: return NemotronEngine()
         case .nemotronMLXInt5:
