@@ -37,6 +37,10 @@ rebooted development machines.
 - If a second SwiftPM command queues on the same `.build` lock, don't leave
   it queued — it will pile its model loads on top of the first the moment
   the lock frees. Cancel it and rerun after the first completes.
+- Never commit raw benchmark run data (per-run JSON, logs, profiler output).
+  Commit one summary report, `docs/benchmarks/<model>.md`; keep raw results
+  in a scratch directory. Test fixtures belong under `scripts/tests/fixtures/`
+  or the test target.
 
 ## Git Conventions
 
@@ -140,6 +144,7 @@ The same skills are exposed to agents that scan `.codex/skills/` through relativ
 **On-Device LLM**
 - `Sources/Qwen3Chat/` — On-device LLM chat (Qwen3.5-0.8B, MLX INT5/INT8 + CoreML INT8)
 - `Sources/FunctionGemma/` — On-device Gemma function-calling (swift-transformers)
+- `Sources/GLiNER/` - Schema-conditioned text classification and entity spans (GLiNER2.5-Decide, DeBERTa encoder, MLX; `speech gliner` CLI command, `gliner-bench` binary)
 
 **Infrastructure**
 - `Sources/MLXCommon/` — Shared MLX utilities (weight loading, quantized layers, memory estimation, `SDPA` multi-head attention helper)
@@ -243,6 +248,7 @@ The `speech` binary is the main entry point (`audio` is a deprecated alias that 
 .build/release/speech compose "happy rock" -o music.wav # MAGNeT text-to-music (30s, 32 kHz)
 .build/release/speech kokoro "Hello" --voice af_heart   # Kokoro TTS (iOS)
 .build/release/speech qwen3-tts-coreml "Hello"          # Qwen3-TTS CoreML (6-model pipeline)
+.build/release/speech gliner classify "Remind me at 6" --labels create_reminder,other --variant int8  # GLiNER decision
 ```
 
 The `speech-server` binary exposes an HTTP + WebSocket API (Hummingbird):
@@ -298,29 +304,42 @@ docs/
   shared-protocols.md       Protocol reference (cross-cutting)
 ```
 
-**Keep local docs in sync when making code changes.**
+**Keep local docs accurate when the behavior or architecture they describe changes.**
 
-### Documentation site (soniqo-web)
+### Documentation site (soniqo.audio)
 
-The public documentation is hosted at **https://soniqo.audio** (Firebase Hosting) and lives in a separate private repository: **soniqo-web**.
+The public documentation is hosted at **https://soniqo.audio** and maintained outside this repository.
 
-**Whenever code changes are made in this repo, both local docs AND the soniqo-web site must be updated.**
+Update the affected guides and website pages when a change affects how someone
+installs, configures, calls, or uses this package, or makes published guidance
+inaccurate.
+
+Internal bug fixes and refactors that restore or preserve documented behavior
+do not require README, guide, or website edits. Record the rationale and
+validation in the PR and regression tests; add release notes when useful to
+users. Do not add implementation-fix notes to stable user guides solely because
+code changed.
+
+Evaluate internal architecture docs separately and update them when their
+documented design or contracts change. Test-only and repository-instruction
+changes do not by themselves require website updates.
 
 ### What requires a docs update
 
-- New features or capabilities added
+- User-facing features or documented behavior change
 - CLI commands added, removed, or flags changed
 - Public API changes (protocols, types, function signatures)
-- New models or model variants added
-- Performance characteristics changed
-- Build requirements or installation steps changed
-- New modules or source structure changes
+- Supported models, variants, formats, or defaults change
+- Published performance characteristics or documented limitations change
+- Build/runtime requirements or installation steps change
+- Public modules or documented architecture change
 
 ### Documentation site structure
 
+Pages on the site, by URL path:
+
 ```
-soniqo-web/public/
-  index.html                Landing page (feature grid, performance stats)
+/                           Landing page (feature grid, performance stats)
   getting-started/          Installation, build instructions, quick start
   guides/
     transcribe/             Qwen3-ASR guide
@@ -346,12 +365,12 @@ Translated READMEs live in the repo root: `README_zh.md`, `README_ja.md`, `READM
 
 ### Mapping: code changes → docs pages
 
-| Code change | Local docs | soniqo-web page(s) |
+| Code change | Local docs | soniqo.audio page(s) |
 |---|---|---|
 | CLI flag added/changed | Relevant inference doc | `/cli/index.html` + relevant guide |
-| New model/module | New model + inference doc | Landing page + new guide + architecture |
-| Protocol change | `shared-protocols.md` | `/api/index.html` |
-| Performance improvement | `benchmarks/` | Landing page perf section + relevant guide |
+| New model or public module | New model + inference doc | Landing page + new guide + architecture |
+| Public protocol change | `shared-protocols.md` | `/api/index.html` |
+| Published performance characteristics changed | `benchmarks/` | Landing page perf section + relevant guide |
 | Build/install change | — | `/getting-started/index.html` |
 | New CLI command | Relevant inference doc | `/cli/index.html` + new guide + landing page |
 | Build/dependency change in demo | `Examples/<Demo>/README.md` | — |

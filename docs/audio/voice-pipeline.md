@@ -23,11 +23,11 @@ Any --> [user interruption] --> Listening (TTS cancelled)
 - **Thinking**: STT produced a transcription, now waiting for LLM to generate a response (pipeline mode only).
 - **Speaking**: TTS is synthesizing and playing audio. Transitions back to Idle when playback completes and `resume_listening()` is called.
 
-User interruption from any state cancels the current TTS output (if playing) and returns to Listening.
+When interruptions are enabled, a user interruption cancels any current TTS output and returns the pipeline to Listening.
 
 ## Event Flow
 
-The pipeline emits events through the event bridge as the state machine progresses:
+The event bridge can deliver callbacks on the audio thread. Each `PipelineEvent` carries only `Sendable` values, so the callback can forward it to the main actor for UI updates. The pipeline emits the following events as the state machine progresses.
 
 | Event | Fired when |
 |-------|-----------|
@@ -38,7 +38,7 @@ The pipeline emits events through the event bridge as the state machine progress
 | `responseCreated` | LLM response generated (pipeline mode) |
 | `responseInterrupted` | User interrupted during TTS playback |
 | `responseAudioDelta` | TTS audio chunk available for playback |
-| `responseDone` | TTS playback completed |
+| `responseDone` | TTS has finished generating samples. Buffered audio may still be playing. |
 | `toolCallStarted` | LLM invoked a tool (pipeline mode with tools) |
 | `toolCallCompleted` | Tool execution finished, result available |
 | `error` | Pipeline error (STT failure, TTS failure, etc.) |
@@ -48,6 +48,8 @@ The pipeline emits events through the event bridge as the state machine progress
 ### Echo
 
 STT transcription is echoed back via TTS — the pipeline speaks back what the user said. No LLM is involved. Useful for testing the full audio loop (mic → VAD → STT → TTS → speaker) without requiring an LLM model.
+
+The macOS SpeechDemo disables interruptions in Echo. It sends silence in place of microphone samples while preparing and playing each reply. It calls `resumeListening()` when playback finishes, after the player has drained the reply.
 
 ### TranscribeOnly
 
@@ -126,6 +128,8 @@ With a classifier attached, a VAD pause becomes a question rather than a verdict
 Eager STT respects the veto: a mid-sentence pause no longer produces an early partial utterance. The `maxUtteranceDuration` force-split bypasses the classifier, and it is never consulted while the agent is speaking, so the interruption path is unchanged.
 
 The call runs synchronously on the audio thread inside `pushAudio(_:)`, once per pause — a few milliseconds for Smart Turn on Apple Silicon; call `prewarm()` after loading so the first pause does not pay for graph compilation. A classifier that throws counts as "turn complete" (the bridge returns 1.0 and logs the error), so a failing model never stalls the conversation. The pipeline events do not carry the probability; wrap the provider if you want to log it.
+
+[ISSEN-EOT](../inference/issen-eot.md) provides Core ML and MLX turn completion through the same hook. Feed audio from a worker queue when using ISSEN-EOT with the pipeline.
 
 ### TTS Blocking
 

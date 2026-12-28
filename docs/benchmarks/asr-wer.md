@@ -91,6 +91,40 @@ and 28.02% for INT8. See
 [MOSS MLX INT5 vs INT8 Benchmark](moss-mlx.md) for the long-context
 diarization results, weight sizes, caveats, and reproduction commands.
 
+### Oruk Fourier 2B MLX 8-bit comparison
+
+The `oruk-fourier-2b-mlx-8bit` engine loads the `mlx/8bit` bundle from
+`oruk/oruk-fourier-2b` through `Qwen3ASRModel.fromPretrained(modelId:subfolder:)`.
+The English-specialized weights reuse the Qwen3-ASR 1.7B architecture and are
+licensed CC BY-NC 4.0. [Model card](https://huggingface.co/oruk/oruk-fourier-2b)
+
+The 2026-12-04 release run used an Apple M5 Pro with 48 GB RAM and macOS 27.2.1.
+Each engine ran in a fresh process with a warm model cache on the same first
+200 LibriSpeech `test-clean` utterances (1,818.5 s, 4,675 reference words).
+Both engines used greedy decoding with the same English hint for scored
+transcriptions and automatic language detection for warmup.
+
+```bash
+.build/release/asr-bench \
+  --dataset ~/datasets/LibriSpeech/test-clean \
+  --engines qwen3-mlx-1.7b-8bit oruk-fourier-2b-mlx-8bit \
+  --language English \
+  --isolated \
+  --limit 200
+```
+
+| Engine | WER% (Agg) | Avg WER% | CER% | Mean RTF | Median RTF | Overall xRT | Load + warmup | Peak RSS (MiB) | Peak footprint (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `oruk-fourier-2b-mlx-8bit` | 1.60 | 2.18 | 0.45 | 0.0920 | 0.0875 | 12.17x | 6.73 s | 2,634 | 5,111 |
+| `qwen3-asr-mlx-1.7b-8bit` | 1.75 | 2.87 | 0.56 | 0.0621 | 0.0577 | 16.63x | 1.78 s | 2,638 | 4,902 |
+
+Oruk made 75 word errors and Qwen3-ASR made 82. The Qwen3-ASR run had higher
+throughput on this machine. Qwen3-ASR at `8effd8f8` and with subfolder support
+produced identical transcripts for all 200 utterances in both run orders.
+Across two runs per build, throughput was 16.22–22.96x real-time on `main`
+and 16.63–19.09x with subfolder support. Peak physical footprint was
+4,752–5,221 MiB on `main` and 4,873–4,902 MiB with subfolder support.
+
 ## Comparison with published models
 
 | Model | Params | Size | Precision | WER% (test-clean) | Source |

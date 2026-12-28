@@ -38,6 +38,10 @@ The `AudioCommon` module defines shared protocols that provide model-agnostic in
 
 ## Protocols
 
+MLX runtimes share a default reusable-buffer cache budget across model lifetimes.
+See [MLX memory policy](inference/mlx-memory.md) for caller limits, overlapping
+models, unload behavior and the distinction from total process memory.
+
 ### SpeechGenerationModel (TTS)
 
 Text-to-speech models that generate audio from text.
@@ -50,13 +54,18 @@ public protocol SpeechGenerationModel: AnyObject {
 }
 ```
 
-**Conforming types:** `Qwen3TTSModel`, `CosyVoiceTTSModel`, `VoxCPM2TTSModel`, `KokoroTTSModel`, `IndexTTS2TTSModel`, `F5TTSModel`, `HiggsTTSModel`
+**Conforming types:** `Qwen3TTSModel`, `CosyVoiceTTSModel`, `VoxCPM2TTSModel`, `KokoroTTSModel`, `IndexTTS2TTSModel`, `F5TTSModel`, `HiggsTTSModel`, `MossTTSNanoModel`
 
 `IndexTTS2TTSModel` implements bundle loading, manifest validation, metadata access, and `ModelMemoryManageable`. It exposes a reference-audio `generate` overload for the expanded IndexTTS2 bundle and runs native reference conditioning, optional `IndexTTS2EmotionControl` preset/vector blending, `IndexTTS2SynthesisOptions` speaking-rate and internal-pause controls, semantic GPT beam sampling, S2Mel decoding, and BigVGAN vocoding. The protocol-only `generate(text:language:)` entry point throws a reference-required error because IndexTTS2 is a zero-shot voice-cloning model.
 
 `F5TTSModel` implements local bundle loading, config validation, `ModelMemoryManageable`, and a reference-audio `generate` overload for the exported F5-TTS bundle. The runtime prepares Vocos-style reference mels, samples target mels with the native DiT flow model, and decodes 24 kHz waveform audio with Vocos. The protocol-only `generate(text:language:)` entry point throws a reference-required error because F5-TTS requires reference audio plus a reference transcript.
 
 `HiggsTTSModel` implements bundle loading, `ModelMemoryManageable`, native reference encoding (`encodeReference`), and reference-audio `generate` overloads for the Higgs TTS 3 bundle. The runtime builds a `<|tts|>`-protocol prompt, samples delay-patterned 8-codebook frames with a Qwen3 backbone and fused codebook head, and decodes 24 kHz audio with the embedded Higgs codec. The protocol-only `generate(text:language:)` performs reference-free synthesis in a model-chosen voice; inline control tags ride inside the text.
+
+`MossTTSNanoModel` implements `SpeechGenerationModel` with mono downmix output and
+80 ms streaming chunks. Its `synthesize` / `synthesizeStream` methods preserve
+48 kHz stereo channels and accept reusable `MossTTSNanoReference` codes. Language
+is inferred from text (`language: nil`). See [MOSS-TTS-Nano inference](inference/moss-tts-nano.md).
 
 ### SpeechRecognitionModel (STT)
 
@@ -72,11 +81,17 @@ public protocol SpeechRecognitionModel: AnyObject {
 
 The `transcribeWithLanguage` method has a default implementation that delegates to `transcribe()` with no language detection. Models that detect language (e.g. ParakeetASR via `NLLanguageRecognizer`) override it to return `TranscriptionResult` with a detected language — used by the voice pipeline to forward language to TTS.
 
-**Conforming types:** `Qwen3ASRModel`, `ParakeetASRModel`, `ParakeetStreamingASRModel`, `NemotronStreamingASRModel`, `OmnilingualASRModel` (CoreML), `OmnilingualASRMLXModel` (MLX)
+**Conforming types:** `Qwen3ASRModel`, `ParakeetASRModel`, `ParakeetStreamingASRModel`, `NemotronStreamingASRModel`, `OmnilingualASRModel` (CoreML), `OmnilingualASRMLXModel` (MLX), `KyutaiSTTModel` (MLX)
 
 `ParakeetStreamingASRModel` additionally exposes streaming APIs — `createSession()` for long-lived streaming with cache state, `transcribeStream(audio:sampleRate:)` for chunked AsyncSequence output, and per-session `pushAudio` / `forceEndOfUtterance` / `finalize` for fine-grained VAD-driven pipelines. The batch `transcribe` entry point runs internal chunking and remains protocol-compatible.
 
 `NemotronStreamingASRModel` exposes the same shape of streaming APIs (`createSession()`, `transcribeStream`, `pushAudio`, `finalize`) minus `forceEndOfUtterance` — Nemotron has no explicit EOU head, so segmentation is driven by the caller (external VAD or punctuation-boundary heuristic) calling `finalize()` directly.
+
+`KyutaiSTTModel` implements this protocol for native MLX delayed-stream ASR.
+Its throwing `transcribe(audio:sampleRate:)` overload reports validation errors;
+`makeSession()` provides incremental 24 kHz PCM input. Language hints do not
+condition the model. `KyutaiSTTVariant` selects FP16, INT4, or the default INT8
+bundle. See [Kyutai STT inference](inference/kyutai-stt.md).
 
 ### StreamingRecognitionModel and StreamingRecognitionSession
 
@@ -85,10 +100,10 @@ owns decoder/cache state, consumes ordered `CapturedAudioChunk` values, and
 returns a common partial/final result without reprocessing earlier chunks.
 
 ```swift
+let session = try model.makeStreamingSession(language: nil)
 let source = AudioFileLoader.stream(
     url: input,
-    options: AudioFileStreamOptions(targetSampleRate: 16_000))
-let session = try model.makeStreamingSession(language: "en-US")
+    options: AudioFileStreamOptions(targetSampleRate: session.inputSampleRate))
 
 for try await chunk in source {
     for update in try session.push(chunk) {
@@ -100,11 +115,15 @@ for update in try session.finish() {
 }
 ```
 
-`ParakeetStreamingASRModel`, `NemotronStreamingASRModel`, and
-`NemotronStreamingASRMLXModel` conform. `StreamingRecognitionUpdate` preserves
+`ParakeetStreamingASRModel`, `NemotronStreamingASRModel`,
+`NemotronStreamingASRMLXModel`, and `KyutaiSTTModel` conform. `StreamingRecognitionUpdate` preserves
 the shared text, final/EOU state, segment index, confidence, language, optional
 segment bounds, and word timings. Inputs must already use the session's
 `inputSampleRate`; capture and file sources can resample before delivery.
+
+Kyutai sessions consume 24 kHz audio and emit cumulative text for segment zero.
+Call `finish()` to flush delayed words and receive a final update; repeated calls
+return no updates. Kyutai has no end-of-utterance head and ignores language hints.
 
 ### ForcedAlignmentModel
 
@@ -172,7 +191,7 @@ public protocol TurnCompletionProvider: AnyObject {
 }
 ```
 
-**Conforming types:** `SmartTurnModel` (Core ML, `SpeechVAD`) — see [Smart Turn model doc](models/smart-turn-v3.md).
+**Conforming types:** [`SmartTurnModel`](models/smart-turn-v3.md) (Core ML, `SpeechVAD`), [`IssenEOTCoreMLModel`](inference/issen-eot.md) (Core ML, `Qwen3ASR`) and `IssenEOTModel` (MLX, `Qwen3ASR`).
 
 ### SpeakerEmbeddingModel
 
@@ -358,9 +377,20 @@ Result of speech recognition including detected language:
 ```swift
 public struct TranscriptionResult: Sendable {
     public let text: String
-    public let language: String?  // e.g. "english", "russian"
+    public let language: String?          // e.g. "english", "russian"
+    public let confidence: Float          // 0.0-1.0, 0.0 when the model does not provide it
+    public let words: [WordConfidence]?   // per-word detail, nil when the model does not provide it
+}
+
+public struct WordConfidence: Sendable {
+    public let word: String
+    public let confidence: Float          // 0.0-1.0
+    public let startTime: Double?         // seconds from the start of the audio, nil if unavailable
+    public let endTime: Double?
 }
 ```
+
+`startTime` and `endTime` are emission-aligned, not forced-aligned. `ParakeetASRModel` starts a word at its first token's emission frame and ends it using the last text token's predicted duration; attached punctuation retains that end. A duration-zero word can have equal start and end times. Times stay absolute across audio windows. For merged short-encoder output, starts are monotonic and timestamps are clamped to the recording duration; confidence uses only the retained tokens. An offline encoder can stamp a word before its acoustic onset. Other models leave these fields nil. Use `Qwen3ForcedAligner` when you need acoustic word boundaries.
 
 ### SpeechSegment
 
@@ -521,6 +551,7 @@ Sources/
 │   ├── SileroModel.swift      Silero VAD streaming network (STFT + encoder + LSTM)
 │   ├── StreamingVADProcessor.swift  Event-driven streaming wrapper
 │   ├── SmartTurn.swift        SmartTurnModel: TurnCompletionProvider (Smart Turn v3.2 end-of-turn classifier, CoreML)
+│   ├── P99Turn.swift          P99TurnModel / P99TurnSession: streaming end-of-turn probabilities (CoreML)
 │   ├── DiarizationPipeline.swift  PyannoteDiarizationPipeline: SpeakerDiarizationModel, SpeakerExtractionCapable
 │   ├── DiarizationHelpers.swift   Shared helpers (merge, compact IDs, resample)
 │   ├── SortformerDiarizer.swift   SortformerDiarizer: SpeakerDiarizationModel (CoreML)
@@ -676,12 +707,103 @@ Unified error type in `AudioCommon` for cross-module error reporting:
 
 Each case produces a human-readable `errorDescription` with full context including underlying errors.
 
+### DownloadError
+
+`HuggingFaceDownloader.downloadWeights`, `downloadFiles`, and
+`downloadFilesByteWeighted` share a retry ladder. When retries are exhausted,
+the final attempt determines which `DownloadError` the caller receives:
+
+| Case | Fields | When |
+|------|--------|------|
+| `stalled` | `modelId`, `seconds` | No download progress within the stall timeout |
+| `checksumMismatch` | `file`, `expected`, `actual` | Downloaded bytes fail the published SHA-256 check |
+| `invalidRemoteFileName` | file name or relative path | A remote path is unsafe |
+| `networkUnavailable` | `modelId`, `detail` | A connectivity failure prevents reaching the Hub |
+| `failedToDownload` | detail | HTTP rejection, other download failure, or offline cache miss |
+
+`stalled`, `checksumMismatch`, `invalidRemoteFileName`, and `networkUnavailable`
+are rethrown with their original associated values. Foreign connectivity errors
+such as `URLError.notConnectedToInternet` become `networkUnavailable`. Other
+failures retain the existing `failedToDownload` wrapper with retry context.
+A stalled or unreachable Hub can use a complete
+cache; a missing requested file or shard still fails. Checksum failures and HTTP
+rejections propagate instead of falling back to cached files.
+
+Compatibility: a stall previously surfaced as `networkUnavailable`. Callers
+handling connectivity failures should now also handle `stalled`. Error case
+signatures are unchanged; callers can inspect associated values without parsing
+`localizedDescription`.
+
+### Download retry observation
+
+The download APIs and model-loading entry points accept
+`downloadOptions: DownloadOptions`. Options are local to a load and are
+forwarded to its nested model, tokenizer, and codec downloads.
+
+```swift
+import AudioCommon
+import CohereTranscribeASR
+
+let options = DownloadOptions(onRetry: { event in
+    if let seconds = event.retryInSeconds {
+        print("Attempt \(event.attempt)/\(event.maxAttempts) failed; retry in \(seconds)s")
+    } else {
+        print("Attempt \(event.attempt)/\(event.maxAttempts) failed; no retries remain")
+    }
+})
+let model = try await CohereTranscribeModel.fromPretrained(
+    downloadOptions: options,
+    progressHandler: { fraction in print(fraction) })
+```
+
+`DownloadRetryEvent` is `Sendable` and carries `modelId`, the one-based failed
+`attempt`, `maxAttempts`, the original `error`, and `retryInSeconds`. A zero delay
+means retry immediately; `nil` means there are no more attempts. The callback
+runs synchronously before sleeping, with no main-actor guarantee. It should
+return promptly. The retry ladder propagates `CancellationError` without
+reporting cancellation as a failed attempt.
+
+An event describes an attempt, not the final model-load outcome. In particular,
+the final event can be followed by successful complete-cache fallback. Offline
+loads and empty file lists do not produce retry events. Byte-progress callbacks
+remain separate. Each failed attempt is also logged through `AudioLog.download`
+at notice level; model IDs and detailed error descriptions use private logging.
+
+`DownloadOptions.retryDelaysSeconds` defaults to `nil`, preserving the existing
+policy. Shared manifest downloads use `[5, 15, 30, 60]` (five attempts).
+`[]` permits one attempt. The existing explicit `retryDelaysSeconds` argument on
+the download APIs takes precedence over the options value. Hub-snapshot loaders
+for FunctionGemma and VoiceChat, and Whisper's separate tokenizer fetch, retain
+their single-attempt default; setting the options delays enables retries for
+those paths too. They use `HuggingFaceDownloader.withDownloadRetries` to report
+attempts while retaining their existing transports, cache paths, and revisions.
+Indic-Mio retains the options for its lazily downloaded WavLM reference encoder.
+
 ### Per-module errors
 
 Modules may also define their own error types for domain-specific failures:
 - `TTSError` (Qwen3TTS) — tokenizer and language errors
 - `CosyVoiceTTSError` (CosyVoiceTTS) — load, download, input, generation errors
 - `DownloadError` (AudioCommon) — HuggingFace download failures
+
+## Native chat, streaming state, and cancellation
+
+`Gemma4ConversationMessage` carries complete role and tool-result history.
+`Gemma4Tool` describes a JSON-schema function; `Gemma4ToolCall` carries an ID,
+name, and structured arguments. `Gemma4Chat.generateResponse` returns text and
+parsed calls, uses bounded prefill, and releases request KV state on exit.
+
+`InferenceCancellationToken` is a thread-safe cooperative cancellation token
+shared by Gemma generation and VoxCPM2 audio generation. Call `cancel()` from
+the requesting thread; `checkCancellation()` throws `CancellationError` after
+cancellation is observed.
+
+`SileroVADModel.makeIndependentStream()` shares immutable weights and creates
+independent LSTM/context state. `processChunkThrowing` propagates inference
+errors; the existing non-throwing `processChunk` keeps its prior behavior.
+
+See [native inference service](inference/native-inference-server.md) for HTTP
+request fields, model identities, streaming, precision, and scheduling.
 
 ## Logging
 
@@ -712,3 +834,20 @@ Used in:
 6. **Separate `ForcedAlignmentModel`** — Distinct from `SpeechRecognitionModel` because input/output differ (audio+text → timestamps vs audio → text)
 7. **Document-only thread safety** — No locks or actors; document the single-threaded contract instead. This matches standard ML library practice (PyTorch, Core ML)
 8. **Sendable on value types** — Config structs with only primitive fields get `Sendable` so they can cross `Task` boundaries without warnings
+
+## Optional runtime ownership
+
+`SpeechRuntime` provides model descriptors, a bounded inference gate, shared
+lazy loading and an optional `ModelRuntime<Model>` owner. `Qwen3ASRRuntime`
+adapts MLX and full CoreML without changing existing protocol signatures.
+The default TTS stream now forwards consumer cancellation to its producer.
+See [ownership and error contracts](inference/model-runtime.md).
+
+## Pocket TTS
+
+`PocketTTSModel` conforms to `SpeechGenerationModel` with CPU-only CoreML defaults,
+24 kHz PCM, and incremental 80 ms frames. Its awaited streaming callback provides
+backpressure; completion emits one empty final marker. Cancellation, callback
+errors, and generation limits throw without successful completion. English and
+the Alba preset are supported by the initial bundle. See
+[Pocket TTS inference](inference/pocket-tts.md).

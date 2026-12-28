@@ -1,6 +1,4 @@
 import XCTest
-import MLX
-import MLXCommon
 import Foundation
 @testable import Qwen3ASR
 
@@ -10,87 +8,22 @@ import Foundation
 /// every CI shard.
 final class Qwen3MemoryGuardTests: XCTestCase {
 
-    // MARK: - Platform-aware cache ceiling (#479 hardening)
-
-    /// On macOS only the 1.7B variant is capped — the case observed to swap.
-    /// Leaving the 0.6B alone preserves existing desktop behaviour.
-    func testDesktopCapsOnlyTheLargeVariant() {
-        let sixteenGB = 16 * 1024 * 1024 * 1024
-
-        XCTAssertNil(
-            Qwen3ASRMemory.cacheLimitBytes(
-                isLargeModel: false, isMemoryConstrainedPlatform: false,
-                physicalMemoryBytes: sixteenGB),
-            "the 0.6B model on a Mac should keep MLX's default cache limit")
-        XCTAssertEqual(
-            Qwen3ASRMemory.cacheLimitBytes(
-                isLargeModel: true, isMemoryConstrainedPlatform: false,
-                physicalMemoryBytes: sixteenGB),
-            Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: sixteenGB))
+    func testWiredMemoryPolicyLeavesIOSLimitAlone() {
+        var calls = 0
+        Qwen3ASRMemory.configureWiredMemory(isIOS: true) { calls += 1 }
+        XCTAssertEqual(calls, 0)
+        Qwen3ASRMemory.configureWiredMemory(isIOS: false) { calls += 1 }
+        XCTAssertEqual(calls, 1)
     }
 
-    /// On a memory-constrained platform every variant is capped. MLX's
-    /// default tracks the device's recommended working set, which has no
-    /// relation to the app's jetsam budget, so the small model was running
-    /// with no ceiling at all on iOS.
-    func testConstrainedPlatformCapsEveryVariant() {
-        let twelveGB = 12 * 1024 * 1024 * 1024
-        let expected = Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: twelveGB)
-
-        for isLarge in [false, true] {
-            XCTAssertEqual(
-                Qwen3ASRMemory.cacheLimitBytes(
-                    isLargeModel: isLarge, isMemoryConstrainedPlatform: true,
-                    physicalMemoryBytes: twelveGB),
-                expected,
-                "isLargeModel=\(isLarge) should be capped on a constrained platform")
-        }
-    }
-
-    // MARK: - Wired-memory pinning policy (#479 hardening)
-
-    /// Pinning 90% of the *device* working set is a macOS policy. On iOS
-    /// what kills the app is its own jetsam limit, and wired pages are not
-    /// reclaimable, so the default there is to pin nothing.
-    func testPinFractionZeroMeansNoWiredLimit() {
-        XCTAssertNil(MetalBudget.wiredLimit(workingSet: 8 * 1024 * 1024 * 1024, fraction: 0),
-                     "a zero fraction must set no wired limit at all")
-        XCTAssertNil(MetalBudget.wiredLimit(workingSet: 0, fraction: 0.9),
-                     "an unknown working set must set no wired limit")
-        XCTAssertEqual(MetalBudget.wiredLimit(workingSet: 1000, fraction: 0.9), 900)
-    }
-
-    #if os(macOS)
-    func testDesktopStillPinsNinetyPercent() {
-        XCTAssertEqual(MetalBudget.defaultPinFraction, 0.9,
-                       "macOS behaviour must be unchanged")
-    }
-    #else
-    func testConstrainedPlatformPinsNothingByDefault() {
-        XCTAssertEqual(MetalBudget.defaultPinFraction, 0.0)
-    }
-    #endif
-
-    // MARK: - MLX errors are survivable (#479 hardening)
-
-    /// mlx-swift's default handler calls `fatalError`, so any MLX failure
-    /// took the host process with it. Transcription must degrade to a
-    /// diagnostic string instead.
-    func testMLXErrorsBecomeADiagnosticStringNotAProcessKill() {
-        struct Boom: Error, LocalizedError {
-            var errorDescription: String? { "simulated MLX failure" }
-        }
-
-        XCTAssertEqual(
-            Qwen3ASRModel.catchingMLXErrors { "transcript" },
-            "transcript",
-            "the guard must be transparent when nothing fails")
-
-        let result = Qwen3ASRModel.catchingMLXErrors { throw Boom() }
-        XCTAssertTrue(result.hasPrefix("[Qwen3ASR MLX error:"),
-                      "a failure must surface as a diagnostic, got: \(result)")
-        XCTAssertTrue(result.contains("simulated MLX failure"),
-                      "the diagnostic must carry the underlying reason")
+    func testWiredMemoryDefaultForCurrentPlatform() {
+        var pinned = false
+        Qwen3ASRMemory.configureWiredMemory { pinned = true }
+        #if os(iOS)
+        XCTAssertFalse(pinned)
+        #else
+        XCTAssertTrue(pinned)
+        #endif
     }
 
     // MARK: - cacheLimitForLarge
@@ -149,6 +82,78 @@ final class Qwen3MemoryGuardTests: XCTestCase {
             Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: Int.min),
             0
         )
+    }
+
+    // MARK: - cacheLimitForSmall
+
+    func testCacheLimitForSmall_8GBMacReturnsEighthRAM() {
+        // 8 GB / 8 = 1 GB, exactly the cap. min picks 1 GB.
+        let eightGB = 8 * 1024 * 1024 * 1024
+        let oneGB = 1 * 1024 * 1024 * 1024
+        XCTAssertEqual(
+            Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: eightGB),
+            oneGB
+        )
+    }
+
+    func testCacheLimitForSmall_4GBMacReturnsEighthRAM() {
+        // 4 GB / 8 = 512 MB, which is below the 1 GB cap → eighth-RAM wins.
+        let fourGB = 4 * 1024 * 1024 * 1024
+        let fiveTwelveMB = 512 * 1024 * 1024
+        XCTAssertEqual(
+            Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: fourGB),
+            fiveTwelveMB
+        )
+    }
+
+    func testCacheLimitForSmall_16GBMacCapDominates() {
+        // 16 GB / 8 = 2 GB; cap clamps to 1 GB.
+        let sixteenGB = 16 * 1024 * 1024 * 1024
+        let oneGB = 1 * 1024 * 1024 * 1024
+        XCTAssertEqual(
+            Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: sixteenGB),
+            oneGB
+        )
+    }
+
+    func testCacheLimitForSmall_64GBMacCapDominates() {
+        // 64 GB / 8 = 8 GB; cap clamps to 1 GB.
+        let sixtyFourGB = 64 * 1024 * 1024 * 1024
+        let oneGB = 1 * 1024 * 1024 * 1024
+        XCTAssertEqual(
+            Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: sixtyFourGB),
+            oneGB
+        )
+    }
+
+    func testCacheLimitForSmall_ZeroReturnsZero() {
+        // Edge case: 0 physical memory shouldn't underflow.
+        XCTAssertEqual(
+            Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: 0),
+            0
+        )
+    }
+
+    func testCacheLimitForSmall_NegativeClampedToZero() {
+        // The max(0, …) clamp must absorb pathological negatives.
+        XCTAssertEqual(
+            Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: Int.min),
+            0
+        )
+    }
+
+    func testCacheLimitForSmall_StaysBelowCacheLimitForLarge() {
+        // Sanity: the small-model cap must never exceed the large-model
+        // cap at the same RAM size — the 0.6B decoder's working set is
+        // smaller, so its ceiling should be tighter or equal, never looser.
+        for physicalGB in [4, 8, 16, 24, 32, 64, 128] {
+            let bytes = physicalGB * 1024 * 1024 * 1024
+            XCTAssertLessThanOrEqual(
+                Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: bytes),
+                Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: bytes),
+                "at \(physicalGB) GB RAM"
+            )
+        }
     }
 
     // MARK: - shouldWarnForLarge
@@ -248,65 +253,4 @@ final class Qwen3MemoryGuardTests: XCTestCase {
         XCTAssertTrue(formatted.contains("empty"))
     }
 
-    // MARK: - cacheLimit save/restore (PersonaPlex regression coverage)
-
-    /// Adversarial-review finding from the workflow: `MLX.Memory.cacheLimit`
-    /// is process-global. The original fix added a per-instance
-    /// `savedMLXCacheLimit` so `unload()` restores the prior cap and
-    /// co-loaded models (PersonaPlex loads ASR + Mimi + LM in the same
-    /// process) don't inherit our 4 GB ceiling. This test exercises the
-    /// save/restore loop directly: simulate what `fromPretrained` does for
-    /// `.large`, then call `unload()` and assert the cap is returned to
-    /// the pre-load value. No model weights touched — pure plumbing test.
-    func testUnload_RestoresPriorMLXCacheLimit() {
-        let initialCap = 8 * 1024 * 1024 * 1024  // 8 GB starting state
-        let appliedCap = 4 * 1024 * 1024 * 1024  // what .large would apply
-        let priorCap = MLX.Memory.cacheLimit
-        defer { MLX.Memory.cacheLimit = priorCap }  // never leak test state
-
-        MLX.Memory.cacheLimit = initialCap
-
-        let model = Qwen3ASRModel(
-            audioConfig: ASRModelSize.large.audioConfig,
-            textConfig: ASRModelSize.large.textConfig(bits: 8))
-
-        // Simulate `fromPretrained`'s save-then-cap step (only the global
-        // state and the instance var; we don't actually load weights).
-        model.savedMLXCacheLimit = MLX.Memory.cacheLimit
-        MLX.Memory.cacheLimit = appliedCap
-
-        XCTAssertEqual(MLX.Memory.cacheLimit, appliedCap,
-                       "precondition: cap should be applied at this point")
-        XCTAssertEqual(model.savedMLXCacheLimit, initialCap,
-                       "precondition: saved limit should match the prior value")
-
-        model.unload()
-
-        XCTAssertEqual(MLX.Memory.cacheLimit, initialCap,
-                       "unload() must restore MLX.Memory.cacheLimit to the saved value — otherwise co-loaded models (PersonaPlex) inherit our 4 GB cap")
-        XCTAssertNil(model.savedMLXCacheLimit,
-                     "unload() must clear the saved value so a re-load doesn't restore a stale limit")
-    }
-
-    /// Small variant doesn't apply a cap (savedMLXCacheLimit stays nil), so
-    /// unload() must NOT modify the global cache limit. Co-loaded models
-    /// must see exactly what they configured themselves.
-    func testUnload_DoesNotRestoreWhenNoSaveWasMade() {
-        let observableCap = 6 * 1024 * 1024 * 1024  // some non-default value
-        let priorCap = MLX.Memory.cacheLimit
-        defer { MLX.Memory.cacheLimit = priorCap }
-
-        MLX.Memory.cacheLimit = observableCap
-
-        let model = Qwen3ASRModel(
-            audioConfig: ASRModelSize.small.audioConfig,
-            textConfig: ASRModelSize.small.textConfig(bits: 4))
-        // Small variant: fromPretrained leaves savedMLXCacheLimit at nil.
-        XCTAssertNil(model.savedMLXCacheLimit)
-
-        model.unload()
-
-        XCTAssertEqual(MLX.Memory.cacheLimit, observableCap,
-                       "unload() on a non-large model must not touch MLX.Memory.cacheLimit")
-    }
 }

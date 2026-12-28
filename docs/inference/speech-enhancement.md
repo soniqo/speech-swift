@@ -2,6 +2,9 @@
 
 ## Overview
 
+The denoise command also supports [Inworld Voice Isolator v1](inworld-voice-isolator.md)
+for offline recordings using Core ML and Metal.
+
 DeepFilterNet3 (Interspeech 2023) removes background noise from speech in real-time. Two interchangeable engines run the neural network:
 
 - **Core ML** (default) — Apple Neural Engine, 8-bit palettized weights with FP16 compute, ~2.2 MB
@@ -127,8 +130,7 @@ noise remains below -50 dBFS across the seam. See
 `Tests/SpeechEnhancementTests/E2EDeepFilterNet3ChunkingTests.swift`.
 
 For seamless GRU streaming we'd need a model re-export with the hidden
-state threaded as explicit CoreML inputs/outputs (see
-`speech-models/.../convert.py` notes). Tracked as a follow-up; not
+state threaded as explicit CoreML inputs/outputs. Tracked as a follow-up; not
 required for the common speech-denoise case.
 
 ## CLI

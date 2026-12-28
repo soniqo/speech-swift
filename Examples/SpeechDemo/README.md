@@ -57,10 +57,10 @@ The app has three tabs:
 2. Leave **Smart Turn end-of-turn detection** on (default) to have each VAD pause confirmed by the end-of-turn classifier, so a mid-sentence pause does not trigger a reply; turn it off to end turns on silence alone
 3. Click **Start** to begin the voice pipeline
 4. Speak into the mic — the pipeline detects speech, transcribes it, and speaks it back. With Smart Turn on, every pause logs a `[Turn]` line with the completion probability and whether the turn was ended or held
-5. Full-duplex: you can interrupt the agent while it's speaking (barge-in)
+5. Wait for Echo to finish speaking before starting your next turn. You can’t interrupt a reply.
 6. Click **Stop** to end the session
 
-The Echo tab uses the `SpeechCore` voice pipeline with AEC (acoustic echo cancellation) for full-duplex operation. Smart Turn is attached with `VoicePipeline.setTurnCompletion(_:)`; if its download fails the pipeline still runs and ends turns on VAD silence.
+The Echo tab sends silence to the `SpeechCore` voice pipeline while preparing and playing each reply. This keeps the audio clock running and prevents the microphone from triggering a new turn with the speaker output. Smart Turn is attached with `VoicePipeline.setTurnCompletion(_:)`. If its download fails, the pipeline still runs and ends turns on VAD silence.
 
 ## Models downloaded on first run
 

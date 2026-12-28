@@ -22,6 +22,8 @@ public struct AudioCLI: ParsableCommand {
             DenoiseCommand.self,
             RestoreCommand.self,
             SeparateCommand.self,
+            AnalyzeMusicCommand.self,
+            PracticeCommand.self,
             ComposeCommand.self,
             SA3ParityCommand.self,
             UpsampleCommand.self,
@@ -30,6 +32,9 @@ public struct AudioCLI: ParsableCommand {
             VibeVoiceCommand.self,
             VibeVoiceEncodeCommand.self,
             TranslateCommand.self,
+            GLiNERCommand.self,
+            ClefCommand.self,
+            InklingCommand.self,
             WakeCommand.self,
             AvatarMotionCommand.self,
         ]

@@ -480,6 +480,28 @@ final class HuggingFaceDownloaderTests: XCTestCase {
         XCTAssertEqual(resolved.path, "/tmp/cache-root/Enc.mlmodelc/weights/weight.bin")
     }
 
+    /// On macOS `/tmp` and `/var` live under `/private`. `standardizedFileURL`
+    /// strips that prefix only from paths that exist, so an existing cache
+    /// directory spelled with `/private` used to refuse every file that had
+    /// not been downloaded yet.
+    func testValidatedLocalPathAcceptsMissingFileUnderPrivatePrefixedDirectory() throws {
+        // Spell the temp dir with `/private` explicitly: `resolvingSymlinksInPath`
+        // strips that prefix the same way `standardizedFileURL` does.
+        let tmp = FileManager.default.temporaryDirectory.path
+        let privateTmp = tmp.hasPrefix("/private/") ? tmp : "/private" + tmp
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: privateTmp), "needs /private (macOS)")
+        let root = URL(fileURLWithPath: privateTmp, isDirectory: true)
+            .appendingPathComponent("private-prefix-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let resolved = try HuggingFaceDownloader.validatedLocalPath(
+            directory: root, relativePath: "config.json")
+        XCTAssertEqual(resolved.path, root.appendingPathComponent("config.json").path)
+        XCTAssertThrowsError(
+            try HuggingFaceDownloader.validatedLocalPath(directory: root, relativePath: "../escape.json"))
+    }
+
     // MARK: - Offline pattern satisfaction
 
     /// `downloadFiles` takes glob patterns, so its offline check has to resolve
@@ -1207,6 +1229,36 @@ final class UnreachableHubFallbackTests: XCTestCase {
             XCTFail("an empty cache has nothing to fall back to")
         } catch {
             // expected
+        }
+    }
+
+    func testNestedFallbackRequiresEveryIndexedShardWithoutRootConfig() async throws {
+        let dir = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let subfolder = "mlx/8bit"
+        let bundle = dir.appendingPathComponent(subfolder)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        for file in ["config.json", "vocab.json", "audio.safetensors"] {
+            try Data(count: 4).write(to: bundle.appendingPathComponent(file))
+        }
+        let index = #"{"weight_map":{"audio_tower.layer":"audio.safetensors","model.layer":"text.safetensors"}}"#
+        try Data(index.utf8).write(to: bundle.appendingPathComponent("model.safetensors.index.json"))
+
+        try await withDeadHub {
+            let options = DownloadOptions(retryDelaysSeconds: [])
+            do {
+                _ = try await HuggingFaceDownloader.downloadWeights(
+                    modelId: "org/model", to: dir, subfolder: subfolder,
+                    requiredFiles: ["config.json", "vocab.json"], downloadOptions: options)
+                XCTFail("An incomplete cache must not be used as a fallback")
+            } catch let error as DownloadError {
+                guard case .networkUnavailable = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+            try Data(count: 4).write(to: bundle.appendingPathComponent("text.safetensors"))
+            let weights = try await HuggingFaceDownloader.downloadWeights(
+                modelId: "org/model", to: dir, subfolder: subfolder,
+                requiredFiles: ["config.json", "vocab.json"], downloadOptions: options)
+            XCTAssertEqual(weights.map(\.lastPathComponent), ["audio.safetensors", "text.safetensors"])
         }
     }
 

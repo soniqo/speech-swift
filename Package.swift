@@ -8,6 +8,15 @@ let package = Package(
         .iOS("18.0")
     ],
     products: [
+        .library(name: "PocketTTS", targets: ["PocketTTS"]),
+        .executable(name: "pocket-tts-bench", targets: ["PocketTTSBenchmark"]),
+        .library(name: "SpeechRuntime", targets: ["SpeechRuntime"]),
+        .library(name: "VoxtralTTS", targets: ["VoxtralTTS"]),
+        .library(name: "Qwen3ASRRuntime", targets: ["Qwen3ASRRuntime"]),
+        .library(name: "GLiNER", targets: ["GLiNER"]),
+        .library(name: "Clef", targets: ["Clef"]),
+        .executable(name: "clef-decide", targets: ["ClefCLI"]),
+        .executable(name: "gliner-bench", targets: ["GLiNERBenchmark"]),
         .library(
             name: "Qwen3ASR",
             targets: ["Qwen3ASR"]
@@ -52,6 +61,9 @@ let package = Package(
             name: "F5TTS",
             targets: ["F5TTS"]
         ),
+        .library(name: "BreezeTTS", targets: ["BreezeTTS"]),
+        .library(name: "FireRedTTS3TTS", targets: ["FireRedTTS3TTS"]),
+        .library(name: "MossVoiceGeneratorTTS", targets: ["MossVoiceGeneratorTTS"]),
         .library(
             name: "HiggsTTS",
             targets: ["HiggsTTS"]
@@ -60,6 +72,7 @@ let package = Package(
             name: "IndexTTS2TTS",
             targets: ["IndexTTS2TTS"]
         ),
+        .library(name: "KyutaiSTT", targets: ["KyutaiSTT"]),
         .library(
             name: "PersonaPlex",
             targets: ["PersonaPlex"]
@@ -93,6 +106,10 @@ let package = Package(
             targets: ["SourceSeparation"]
         ),
         .library(
+            name: "MusicTools",
+            targets: ["MusicTools"]
+        ),
+        .library(
             name: "CanaryASR",
             targets: ["CanaryASR"]
         ),
@@ -107,6 +124,10 @@ let package = Package(
         .library(
             name: "NemotronStreamingASR",
             targets: ["NemotronStreamingASR"]
+        ),
+        .library(
+            name: "NemotronTranscribeASR",
+            targets: ["NemotronTranscribeASR"]
         ),
         .library(
             name: "VoiceChat",
@@ -148,6 +169,7 @@ let package = Package(
             name: "MagpieTTSCoreML",
             targets: ["MagpieTTSCoreML"]
         ),
+        .library(name: "MossTTSNano", targets: ["MossTTSNano"]),
         .library(
             name: "OmnilingualASR",
             targets: ["OmnilingualASR"]
@@ -180,6 +202,7 @@ let package = Package(
             name: "MADLADTranslation",
             targets: ["MADLADTranslation"]
         ),
+        .library(name: "RivaTranslation", targets: ["RivaTranslation"]),
         .library(
             name: "SpeechUI",
             targets: ["SpeechUI"]
@@ -245,9 +268,29 @@ let package = Package(
         // on a clean checkout. https://github.com/hummingbird-project/swift-websocket
         .package(url: "https://github.com/hummingbird-project/swift-websocket.git", "1.5.0"..<"1.6.0"),
         // WhisperKit (Argmax) — retained for benchmark comparison against the native WhisperASR runtime.
-        .package(url: "https://github.com/argmaxinc/WhisperKit", from: "1.0.0")
+        .package(url: "https://github.com/argmaxinc/WhisperKit", from: "1.0.0"),
+        // Grammar-constrained decoding for chat response formats. The same engine and release
+        // Ollama's MLX runner applies to structured outputs; exact so a grammar change is a
+        // deliberate bump.
+        .package(url: "https://github.com/mlc-ai/xgrammar", exact: "0.2.7")
     ],
     targets: [
+        .target(name: "PocketTTS", dependencies: ["AudioCommon", "SpeechRuntime"],
+                exclude: ["THIRD_PARTY_NOTICES.md", "Apache-2.0.txt"]),
+        .testTarget(
+            name: "MLXCommonTests",
+            dependencies: [
+                "MLXCommon", "AudioCommon", "SpeechVAD", "OmniVoiceTTS", "GLiNER",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXRandom", package: "mlx-swift")
+            ]
+        ),
+        .testTarget(name: "PocketTTSTests", dependencies: ["PocketTTS", "AudioCommon"], resources: [.process("Resources")]),
+        .executableTarget(name: "PocketTTSBenchmark", dependencies: ["PocketTTS", "KokoroTTS", "AudioCommon"]),
+        .target(name: "SpeechRuntime"),
+        .target(name: "Qwen3ASRRuntime", dependencies: ["SpeechRuntime", "Qwen3ASR", "AudioCommon"]),
+        .testTarget(name: "SpeechRuntimeTests", dependencies: ["SpeechRuntime"]),
+        .testTarget(name: "Qwen3ASRRuntimeTests", dependencies: ["Qwen3ASRRuntime", "Qwen3ASR", "AudioCommon"]),
         .target(
             name: "AudioCommon",
             dependencies: [
@@ -270,6 +313,7 @@ let package = Package(
                 "AudioCommon",
                 "MLXCommon",
                 "SpeechVAD",
+                .product(name: "Tokenizers", package: "swift-transformers"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift")
@@ -306,11 +350,13 @@ let package = Package(
         .target(
             name: "CohereTranscribeASR",
             dependencies: [
+                "MLXCommon",
                 "AudioCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
                 .product(name: "MLXFFT", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
             ]
         ),
         .target(
@@ -393,6 +439,8 @@ let package = Package(
             dependencies: [
                 "AudioCommon",
                 "MLXCommon",
+                "SpeechRuntime",
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
@@ -412,6 +460,49 @@ let package = Package(
             ]
         ),
         .target(
+            name: "BreezeTTS",
+            dependencies: [
+                "AudioCommon", "MLXCommon", "Qwen3TTS",
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .target(
+            name: "FireRedTTS3TTS",
+            dependencies: [
+                "AudioCommon", "MLXCommon",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFFT", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .testTarget(
+            name: "FireRedTTS3TTSTests",
+            dependencies: ["FireRedTTS3TTS", "AudioCommon", .product(name: "MLX", package: "mlx-swift")],
+            resources: [.copy("Resources")]
+        ),
+        .target(
+            name: "MossVoiceGeneratorTTS",
+            dependencies: [
+                "AudioCommon", "MLXCommon",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .testTarget(
+            name: "MossVoiceGeneratorTTSTests",
+            dependencies: ["MossVoiceGeneratorTTS", "Qwen3TTS", "AudioCommon", "MLXCommon", .product(name: "MLX", package: "mlx-swift")],
+            resources: [.copy("Fixtures")]
+        ),
+        .target(
             name: "HiggsTTS",
             dependencies: [
                 "AudioCommon",
@@ -424,6 +515,19 @@ let package = Package(
             ]
         ),
         .target(
+            name: "VoxtralTTS",
+            dependencies: [
+                "AudioCommon", "MLXCommon", "SpeechRuntime",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXRandom", package: "mlx-swift"),
+            ],
+            resources: [.copy("LICENSE-reference")]
+        ),
+        .testTarget(name: "VoxtralTTSTests", dependencies: ["VoxtralTTS", "Qwen3ASR", "AudioCommon"],
+                    resources: [.copy("Resources")]),
+        .target(
             name: "IndexTTS2TTS",
             dependencies: [
                 "AudioCommon",
@@ -431,6 +535,15 @@ let package = Package(
                 "MLXCommon",
                 "SpeechRestoration",
                 .product(name: "MLX", package: "mlx-swift"),
+            ]
+        ),
+        .target(
+            name: "KyutaiSTT",
+            dependencies: [
+                "MLXCommon",
+                "AudioCommon", "PersonaPlex",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
             ]
         ),
         .target(
@@ -465,7 +578,8 @@ let package = Package(
                 "PersonaPlex",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXFast", package: "mlx-swift")
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXRandom", package: "mlx-swift")
             ]
         ),
         .target(
@@ -521,6 +635,9 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MusicTools"
+        ),
+        .target(
             name: "CanaryASR",
             dependencies: [
                 "AudioCommon",
@@ -546,6 +663,22 @@ let package = Package(
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
+            ]
+        ),
+        .target(
+            name: "NemotronTranscribeASR",
+            dependencies: [
+                "AudioCommon",
+                "MLXCommon",
+                "SpeechVAD",
+                "VoiceChat",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFFT", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
             ]
         ),
         .target(
@@ -629,6 +762,7 @@ let package = Package(
                 .product(name: "MLXRandom", package: "mlx-swift"),
             ]
         ),
+        .target(name: "MossTTSNano", dependencies: ["AudioCommon"]),
         .target(
             name: "OmnilingualASR",
             dependencies: [
@@ -666,16 +800,57 @@ let package = Package(
                 "AudioCommon",
             ]
         ),
+        // C surface over XGrammar's C++ API, so Qwen3Chat (and everything importing it) stays
+        // free of Swift/C++ interoperability.
+        .target(
+            name: "CXGrammarBridge",
+            dependencies: [
+                .product(name: "XGrammar", package: "xgrammar"),
+            ],
+            exclude: ["vendor/dlpack/LICENSE"],
+            cxxSettings: [
+                // dlpack.h, vendored from XGrammar's own 3rdparty copy (Apache-2.0): XGrammar's
+                // public matcher header includes it but keeps its search path private.
+                .headerSearchPath("vendor"),
+                .define("XGRAMMAR_ENABLE_LOG_DEBUG", to: "0"),
+                .define("XGRAMMAR_ENABLE_CPPTRACE", to: "0"),
+            ]
+        ),
         .target(
             name: "Qwen3Chat",
             dependencies: [
                 "AudioCommon",
                 "MLXCommon",
+                "CXGrammarBridge",
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
             ]
         ),
+        .target(name: "Clef", dependencies: ["Qwen3Chat", "MLXCommon", "AudioCommon",
+            .product(name: "MLX", package: "mlx-swift"),
+            .product(name: "MLXNN", package: "mlx-swift"),
+            .product(name: "MLXFast", package: "mlx-swift"),
+            .product(name: "Hub", package: "swift-transformers"),
+            .product(name: "Tokenizers", package: "swift-transformers")], resources: [.copy("LICENSE-reference")]),
+        .executableTarget(name: "ClefCLI", dependencies: ["Clef"]),
+        .testTarget(name: "ClefTests", dependencies: ["Clef", "Qwen3Chat",
+            .product(name: "MLXNN", package: "mlx-swift"),
+            .product(name: "MLX", package: "mlx-swift")], resources: [.copy("Fixtures")]),
+        .target(name: "GLiNER", dependencies: [
+            "MLXCommon",
+            "AudioCommon",
+            .product(name: "Hub", package: "swift-transformers"),
+            .product(name: "MLX", package: "mlx-swift"),
+            .product(name: "MLXNN", package: "mlx-swift"),
+            .product(name: "Tokenizers", package: "swift-transformers"),
+        ], resources: [.copy("LICENSE-reference")]),
+        .executableTarget(name: "GLiNERBenchmark", dependencies: ["GLiNER", .product(name: "MLX", package: "mlx-swift")]),
+        .testTarget(name: "GLiNERTests", dependencies: ["GLiNER", "GLiNERBenchmark", .product(name: "MLX", package: "mlx-swift"), .product(name: "MLXNN", package: "mlx-swift")]),
         .target(
             name: "FunctionGemma",
             dependencies: [
@@ -693,6 +868,18 @@ let package = Package(
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
                 .product(name: "Transformers", package: "swift-transformers"),
+            ]
+        ),
+        .target(
+            name: "RivaTranslation",
+            dependencies: [
+                "AudioCommon",
+                "MLXCommon",
+                "SpeechRuntime",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
             ]
         ),
         .target(
@@ -724,6 +911,7 @@ let package = Package(
         .target(
             name: "Audio2Face3D",
             dependencies: [
+                "MLXCommon",
                 "AudioCommon",
                 .product(name: "MLX", package: "mlx-swift")
             ]
@@ -731,7 +919,14 @@ let package = Package(
         .target(
             name: "AudioCLILib",
             dependencies: [
+                "MLXCommon",
+                "FishAudioTTS",
+                "PocketTTS",
+                "VoxtralTTS",
+                "SpeechRuntime",
+                "Qwen3ASRRuntime",
                 "CohereTranscribeASR",
+                "KyutaiSTT",
                 "Qwen3ASR",
                 "Qwen3TTS",
                 "CosyVoiceTTS",
@@ -744,9 +939,11 @@ let package = Package(
                 "SpeechEnhancement",
                 "SpeechRestoration",
                 "SourceSeparation",
+                "MusicTools",
                 "ParakeetASR",
                 "ParakeetStreamingASR",
                 "NemotronStreamingASR",
+                "NemotronTranscribeASR",
                 "WhisperASR",
                 "MossTranscribe",
                 "VoiceChat",
@@ -757,6 +954,9 @@ let package = Package(
                 "VoxCPM2TTS",
                 "F5TTS",
                 "HiggsTTS",
+                "BreezeTTS",
+                "FireRedTTS3TTS",
+                "MossVoiceGeneratorTTS",
                 "IndexTTS2TTS",
                 "IndicMioTTS",
                 "MAGNeTMusicGen",
@@ -765,6 +965,9 @@ let package = Package(
                 "MagpieTTS",
                 "MagpieTTSCoreML",
                 "MADLADTranslation",
+                "MossTTSNano",
+                "GLiNER",
+                "Clef",
                 "SpeechWakeWord",
                 "Audio2Face3D",
                 "AudioCommon",
@@ -783,6 +986,7 @@ let package = Package(
             name: "AsrBenchmark",
             dependencies: [
                 "AudioCommon",
+                "KyutaiSTT",
                 "CohereTranscribeASR",
                 "Qwen3ASR",
                 "ParakeetASR",
@@ -791,6 +995,7 @@ let package = Package(
                 "WhisperASR",
                 "VoxtralASR",
                 "MossTranscribe",
+                .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser")
             ]
@@ -824,6 +1029,13 @@ let package = Package(
         .target(
             name: "AudioServer",
             dependencies: [
+                "Qwen3Chat",
+                "WhisperASR",
+                .product(name: "MLX", package: "mlx-swift"),
+                "PocketTTS",
+                "VoxtralTTS",
+                "SpeechRuntime",
+                "Qwen3ASRRuntime",
                 "Qwen3ASR",
                 "Qwen3TTS",
                 "Qwen3TTSCoreML",
@@ -864,7 +1076,10 @@ let package = Package(
         ),
         .testTarget(
             name: "CSMTests",
-            dependencies: ["CSM", "PersonaPlex"]
+            dependencies: [
+                "CSM", "PersonaPlex",
+                .product(name: "MLX", package: "mlx-swift"),
+            ]
         ),
         .testTarget(
             name: "BenchmarkSupportTests",
@@ -893,7 +1108,14 @@ let package = Package(
         ),
         .testTarget(
             name: "Qwen3ASRTests",
-            dependencies: ["Qwen3ASR", "SpeechVAD", "AudioCommon"],
+            dependencies: [
+                "Qwen3ASR",
+                "SpeechVAD",
+                "AudioCommon",
+                "MLXCommon",
+                // PreQuantizedLinearTests imports MLXRandom.
+                .product(name: "MLXRandom", package: "mlx-swift"),
+            ],
             resources: [
                 .copy("Resources/test_audio.wav"),
                 .copy("Resources/kokoro_continuous_stitched.wav"),
@@ -914,6 +1136,14 @@ let package = Package(
             dependencies: ["VoiceChatBenchmark"]
         ),
         .testTarget(
+            name: "KyutaiSTTTests",
+            dependencies: ["KyutaiSTT", "AudioCommon", "PersonaPlex", "KokoroTTS"]
+        ),
+        .testTarget(
+            name: "AsrBenchmarkTests",
+            dependencies: ["AsrBenchmark"]
+        ),
+        .testTarget(
             name: "CohereTranscribeASRTests",
             dependencies: ["CohereTranscribeASR", "AudioCommon"]
         ),
@@ -930,6 +1160,8 @@ let package = Package(
             dependencies: [
                 "MossTranscribe",
                 "AudioCommon",
+                "MLXCommon",
+                .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Tokenizers", package: "swift-transformers")
             ]
         ),
@@ -971,7 +1203,8 @@ let package = Package(
             dependencies: [
                 "FishAudioTTS", "AudioCommon", "MLXCommon", "Qwen3ASR",
                 .product(name: "MLX", package: "mlx-swift")
-            ]
+            ],
+            resources: [.copy("Resources")]
         ),
         .testTarget(
             name: "F5TTSTests",
@@ -983,6 +1216,11 @@ let package = Package(
                 .copy("Resources/pinyin_fixtures.json"),
                 .copy("Resources/pinyin_lexicon_subset.tsv"),
             ]
+        ),
+        .testTarget(
+            name: "BreezeTTSTests",
+            dependencies: ["BreezeTTS", "Qwen3ASR", "AudioCommon"],
+            resources: [.copy("Resources")]
         ),
         .testTarget(
             name: "HiggsTTSTests",
@@ -1029,7 +1267,22 @@ let package = Package(
             resources: [
                 .copy("Resources/test_audio.wav"),
                 .copy("Resources/test_audio_german.wav"),
-                .copy("Resources/nemo_mel_reference.json")
+                .copy("Resources/tdt_duration_zero.wav"),
+                .copy("Resources/tdt_duration_zero.txt"),
+                .copy("Resources/quiet_window_calibration.wav"),
+                .copy("Resources/quiet_window_calibration.txt"),
+                .copy("Resources/legacy_mel_reference.json"),
+                .copy("Resources/context_french.wav"),
+                .copy("Resources/context_english.wav"),
+                .copy("Resources/context_phase.wav"),
+                .copy("Resources/context_regressions.txt"),
+                .copy("Resources/context_empty_window.wav"),
+                .copy("Resources/join_earlier_anchor.wav"),
+                .copy("Resources/join_late_anchor.wav"),
+                .copy("Resources/join_french_continuation.wav"),
+                .copy("Resources/join_regressions.txt"),
+                .copy("Resources/nemo_mel_reference.json"),
+                .copy("Resources/nemo_mel_reference_quiet.json")
             ]
         ),
         .testTarget(
@@ -1044,7 +1297,16 @@ let package = Package(
             dependencies: ["NemotronStreamingASR", "AudioCommon", "KokoroTTS"],
             resources: [
                 .copy("Resources/test_audio.wav"),
+                .copy("Resources/overlapped_speech.wav"),
                 .copy("Resources/english.json"),
+            ]
+        ),
+        .testTarget(
+            name: "NemotronTranscribeASRTests",
+            dependencies: [
+                "NemotronTranscribeASR",
+                "AudioCommon",
+                .product(name: "MLX", package: "mlx-swift"),
             ]
         ),
         .testTarget(
@@ -1105,6 +1367,10 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "MusicToolsTests",
+            dependencies: ["MusicTools"]
+        ),
+        .testTarget(
             name: "VibeVoiceTTSTests",
             dependencies: [
                 "VibeVoiceTTS",
@@ -1121,6 +1387,7 @@ let package = Package(
             dependencies: [
                 "VoxCPM2TTS",
                 "AudioCommon",
+                "MLXCommon",
                 .product(name: "MLX", package: "mlx-swift")
             ]
         ),
@@ -1137,7 +1404,8 @@ let package = Package(
             dependencies: [
                 "StableAudio3MusicGen",
                 "AudioCommon",
-                .product(name: "MLX", package: "mlx-swift")
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
             ]
         ),
         .testTarget(
@@ -1167,6 +1435,8 @@ let package = Package(
             ],
             resources: [.process("Resources")]
         ),
+        .testTarget(name: "MossTTSNanoTests", dependencies: ["MossTTSNano", "AudioCommon", "Qwen3ASR"],
+                    resources: [.process("Resources")]),
         .testTarget(
             name: "Qwen3ChatTests",
             dependencies: [
@@ -1178,7 +1448,8 @@ let package = Package(
                 // Gemma4AttentionBlockTests imports MLXRandom; without it the
                 // whole test bundle fails to build.
                 .product(name: "MLXRandom", package: "mlx-swift"),
-            ]
+            ],
+            resources: [.copy("Fixtures/Inkling2")]
         ),
         .testTarget(
             name: "FunctionGemmaTests",
@@ -1195,16 +1466,25 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "RivaTranslationTests",
+            dependencies: [
+                "RivaTranslation",
+                "AudioCommon",
+                .product(name: "MLX", package: "mlx-swift"),
+            ]
+        ),
+        .testTarget(
             name: "AudioCLITests",
             dependencies: [
                 "AudioCLILib",
+                "GLiNER",
                 .product(name: "ArgumentParser", package: "swift-argument-parser")
             ]
         ),
         .testTarget(
             name: "AudioServerTests",
             dependencies: [
-                "AudioServer"
+                "AudioServer", "SpeechRuntime", "VoxtralTTS", "PocketTTS"
             ],
             resources: [
                 .copy("Resources/test_audio.wav")
@@ -1252,5 +1532,7 @@ let package = Package(
                 "AudioCommon"
             ]
         )
-    ]
+    ],
+    // XGrammar's headers need C++17; LocalVQEAECFrontend is C++17-clean.
+    cxxLanguageStandard: .cxx17
 )

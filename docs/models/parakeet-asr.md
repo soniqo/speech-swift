@@ -46,13 +46,17 @@ The model is split into 3 CoreML sub-models for optimal compute unit placement:
 |-------|---------|--------------|---------|
 | `encoder.mlmodelc` | CPU + Neural Engine | INT8 palettized | Mel → 1024-dim encoded features |
 | `decoder.mlmodelc` | CPU + Neural Engine | None | LSTM prediction network |
-| `joint.mlmodelc` | CPU + Neural Engine | None | Dual-head token + duration logits |
+| `joint.mlmodelc` | CPU | None | Dual-head token + duration logits |
+
+The table shows the default compute choices on a physical device. The shipped joint models apply softmax and log in FP16. On the Neural Engine, small token probabilities can round to zero before the log, erasing the score differences that the decoder needs. The runtime keeps the joint on CPU by default and allows CPU + GPU for the joint when requested through `SPEECH_COREML_COMPUTE_UNITS=cpuAndGPU` or `all`.
 
 Default model (`aufklarer/Parakeet-TDT-v3-CoreML-INT8-30s`):
 - **INT8** palettized encoder — ~50% size reduction, best quality/speed balance
 - **Single fixed shape** (3000 mel frames = 30s), not EnumeratedShapes — so it loads on any CoreML compute unit (CPU-only, GPU, or Neural Engine) without the heavy multi-shape compile. Audio longer than 30s is window-chunked in `transcribeAudio`. The `aufklarer/Parakeet-TDT-v3-CoreML-INT8-iOS-5s` variant (fixed 500 frames = 5s) trades a smaller window for lower runtime memory on iOS.
 
 The `-30s` and `-iOS-5s` builds target iOS17 and ANE-compile cleanly on M5 — single-shape sidesteps the BNNS validator issue that hit the older EnumeratedShapes builds. New builds from this converter use `ct.target.iOS18`, since iOS18 is needed for the multi-encoder repo (below) to avoid the same validator path on EnumeratedShapes-style dynamic `tile` ops.
+
+Parakeet Ultra is an opt-in variant with Moondream's post-trained v3 encoder, predictor, and joint weights. Its Core ML bundle uses a fixed 3,000-frame input, an 8-bit palettized encoder, and FP16 decoder and joint. It produces the same 8,193 token logits and five duration logits as v3. Swift computes the mel features and splits long recordings into 30-second windows. [Moondream model card](https://huggingface.co/moondream/parakeet-ultra)
 
 The legacy multi-encoder repo `aufklarer/Parakeet-TDT-v3-CoreML-INT8` ships three single-shape encoders in one directory:
 
@@ -83,8 +87,14 @@ Mel preprocessing (pre-emphasis, STFT, mel filterbank, normalization) is done in
 - Sample rate: 16kHz
 - Mel bins: 128
 - n_fft: 512, hop: 160, win: 400
-- Window: Hanning
+- Window: symmetric Hann, centered within the FFT frame
 - Pre-emphasis: 0.97 (applied in Swift via vDSP)
+- Power spectrum: scaled by `0.25` to compensate for vDSP's real-forward FFT amplitude factor of 2
+- Log features: `log(mel + 2^-26)`, retaining the package's legacy power-to-floor ratio after the FFT correction; the explicit internal NeMo reference calibration uses `2^-24`
+- Normalization: per-feature statistics over each primary window's valid frames; constant windows and padding are zeroed. An empty original short-encoder window can retry with feature statistics from a bounded 30-second context.
+- Long recordings: PCM windows are preprocessed independently. Five-second encoders retain the original cuts and add overlapping context; `WindowStitcher.swift` joins matching words using absolute emission times and preserves their token probabilities. Conflicting phrases are compared using mean log word confidence, so a later match cannot discard a stronger primary phrase; stronger context can still repair uncertain primary text. Confidence checks are limited to the overlap. Primary buffers are bounded by the encoder window, and retry features are bounded by 30 seconds. All inference passes run sequentially. Longer encoders retain consecutive windows.
+- TDT movement: duration-zero non-blank tokens retain the frame; blanks move by at least one frame, with a ten-symbol per-frame limit
+- Word timing: token starts plus predicted durations, with attached punctuation ending at the preceding text token
 
 ## CLI Usage
 
@@ -119,6 +129,7 @@ Implementation notes:
 ## Model Weights
 
 - [aufklarer/Parakeet-TDT-v3-CoreML-INT8-30s](https://huggingface.co/aufklarer/Parakeet-TDT-v3-CoreML-INT8-30s) — default (single fixed 30s shape)
+- [aufklarer/Parakeet-Ultra-CoreML-INT8-30s](https://huggingface.co/aufklarer/Parakeet-Ultra-CoreML-INT8-30s) — opt-in Ultra variant (single fixed 30s shape)
 - [aufklarer/Parakeet-TDT-v3-CoreML-INT8-iOS-5s](https://huggingface.co/aufklarer/Parakeet-TDT-v3-CoreML-INT8-iOS-5s) — iOS (single fixed 5s shape, lower memory)
 - [aufklarer/Parakeet-TDT-v3-CoreML-INT8](https://huggingface.co/aufklarer/Parakeet-TDT-v3-CoreML-INT8) — multi-encoder repo (`encoder.mlmodelc` 30s, `encoder_5s.mlmodelc`, `encoder_15s.mlmodelc`)
 

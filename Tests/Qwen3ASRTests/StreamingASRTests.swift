@@ -223,10 +223,78 @@ final class StreamingASRTests: XCTestCase {
                 "Segment timestamps must not be inverted: \(segment.startTime) -> \(segment.endTime)")
         }
 
+        for (earlier, later) in zip(finals, finals.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(
+                later.startTime + 1.0 / 16000, earlier.endTime,
+                "Final timestamps overlap after a forced split")
+        }
+
         // Verify segment indices are sequential
         for (i, segment) in finals.enumerated() {
             XCTAssertEqual(segment.segmentIndex, i, "Segment indices should be sequential")
         }
+    }
+
+    /// End the fixture during speech after at least one forced split.
+    private func assertFlushAfterForceSplit(emitPartials: Bool) async throws {
+        guard let wavURL = Bundle.module.url(forResource: "test_audio", withExtension: "wav") else {
+            throw XCTSkip("Test WAV file not found in bundle resources")
+        }
+        let (samples, sampleRate) = try AudioFileLoader.loadWAV(url: wavURL)
+        let resampled = AudioFileLoader.resample(samples, from: sampleRate, to: 16000)
+        // The bundled recording contains speech at 8 seconds. Cut it before its
+        // subsequent silence so the last speech interval must close on flush.
+        XCTAssertGreaterThanOrEqual(resampled.count, 8 * 16000)
+        let audio = Array(resampled.prefix(8 * 16000))
+        let vad = try await SileroVADModel.fromPretrained()
+        let asr = try await Qwen3ASRModel.fromPretrained()
+        let processor = StreamingVADProcessor(model: vad)
+        var endedBeforeFlush = false
+        for offset in stride(from: 0, to: audio.count, by: SileroVADModel.chunkSize) {
+            let end = min(offset + SileroVADModel.chunkSize, audio.count)
+            for event in processor.process(samples: Array(audio[offset..<end])) {
+                if case .speechEnded = event { endedBeforeFlush = true }
+            }
+        }
+        XCTAssertFalse(endedBeforeFlush, "Fixture speech ended before flush")
+        let flushEnds = processor.flush().compactMap { event -> SpeechSegment? in
+            if case .speechEnded(let segment) = event { return segment }
+            return nil
+        }
+        XCTAssertEqual(flushEnds.count, 1, "Fixture must end with an open speech interval")
+        guard let vadEnd = flushEnds.first else { return }
+        vad.resetState()
+
+        let streaming = StreamingASR(asrModel: asr, vadModel: vad)
+        let config = StreamingASRConfig(maxSegmentDuration: 1.0,
+                                        emitPartialResults: emitPartials,
+                                        partialResultInterval: 0.5)
+        var segments: [TranscriptionSegment] = []
+        for try await segment in streaming.transcribeStream(audio: audio, config: config) {
+            segments.append(segment)
+        }
+        let finals = segments.filter { $0.isFinal }
+        XCTAssertGreaterThan(finals.count, 1, "Expected a forced split and a flushed final")
+        if emitPartials {
+            XCTAssertTrue(segments.contains { !$0.isFinal }, "Expected partial captions")
+        }
+        guard finals.count > 1, let last = finals.last else { return }
+        let earlier = finals[finals.count - 2]
+        print("[flush] partials=\(emitPartials) VAD=\(vadEnd.startTime)-\(vadEnd.endTime) previousEnd=\(earlier.endTime) final=\(last.startTime)-\(last.endTime)")
+        XCTAssertEqual(last.endTime, vadEnd.endTime, accuracy: 1.0 / 16000,
+                       "Last caption should come from the flushed VAD interval")
+        XCTAssertGreaterThanOrEqual(last.startTime + 1.0 / 16000, earlier.endTime,
+                                    "Flushed final overlaps the preceding caption")
+        XCTAssertEqual(last.startTime, earlier.endTime, accuracy: 1.0 / 16000,
+                       "Flushed audio should begin where the forced split ended")
+    }
+
+    func testForceSplitFlushTimestamps() async throws {
+        try await assertFlushAfterForceSplit(emitPartials: false)
+    }
+
+    func testForceSplitFlushTimestampsWithPartials() async throws {
+        try await assertFlushAfterForceSplit(emitPartials: true)
     }
 
     func testStreamingWithPartialResults() async throws {

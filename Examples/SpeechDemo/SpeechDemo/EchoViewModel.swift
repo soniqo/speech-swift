@@ -2,6 +2,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import os
 import ParakeetASR
 import Qwen3TTS
 import SpeechCore
@@ -51,10 +52,20 @@ final class EchoViewModel {
     private var turnCompletion: LoggingTurnCompletion?
     private var pipeline: VoicePipeline?
     private var audioEngine: AVAudioEngine?
-    private let player = StreamingAudioPlayer()
-    private var debugMicBuffer: [Float] = []
+    private let player: StreamingAudioPlayer
+    private var microphoneGate: EchoMicrophoneGate?
+    private var debugMicBuffer = OSAllocatedUnfairLock(initialState: [Float]())
     private var debugTTSBuffer: [Float] = []
     private var speechStartTime: Date?
+    private let debugDirectory: URL?
+
+    init(
+        player: StreamingAudioPlayer = StreamingAudioPlayer(),
+        debugDirectory: URL? = FileManager.default.temporaryDirectory
+    ) {
+        self.player = player
+        self.debugDirectory = debugDirectory
+    }
 
     var modelsLoaded: Bool { vad != nil && asr != nil && tts != nil }
 
@@ -93,7 +104,7 @@ final class EchoViewModel {
             }.value
 
             loadingStatus = "Loading TTS (Qwen3 Base)..."
-            tts = try await Task.detached {
+            tts = try await Task.detached { [weak self] in
                 try await Qwen3TTSModel.fromPretrained(
                     modelId: TTSModelVariant.base.rawValue
                 ) { (progress: Double, status: String) in
@@ -118,7 +129,16 @@ final class EchoViewModel {
     func startPipeline() {
         guard let vad, let asr, let tts else { return }
         guard !isRunning else { return }
+        let pushAudio = startSession(stt: asr, tts: tts, vad: vad)
+        startMicrophone(pushAudio: pushAudio)
+    }
 
+    /// Connect the models and player independently of the input device.
+    func startSession(
+        stt: SpeechRecognitionModel, tts: SpeechGenerationModel, vad: StreamingVADProvider
+    ) -> ([Float]) -> Void {
+        let gate = EchoMicrophoneGate()
+        microphoneGate = gate
         var config = PipelineConfig()
         config.mode = .echo
         config.allowInterruptions = false
@@ -126,12 +146,12 @@ final class EchoViewModel {
         config.eagerSTT = false
         config.maxResponseDuration = 15.0
 
-        pipeline = VoicePipeline(
-            stt: asr, tts: tts, vad: vad, config: config,
-            onEvent: { [weak self] event in
-                DispatchQueue.main.async { self?.handleEvent(event) }
-            }
+        let pipeline = VoicePipeline(
+            stt: stt, tts: tts, vad: vad, config: config,
+            onEvent: eventHandler(for: gate)
         )
+
+        self.pipeline = pipeline
 
         // End-of-turn classifier: a VAD pause only ends the turn once Smart Turn
         // agrees (probability >= turnCompletionThreshold); otherwise the pipeline
@@ -140,38 +160,42 @@ final class EchoViewModel {
         turnCompletion = nil
         if smartTurnEnabled, let smartTurn {
             let threshold = config.turnCompletionThreshold
-            let logging = LoggingTurnCompletion(model: smartTurn) { [weak self] probability, seconds in
-                DispatchQueue.main.async {
-                    guard let self else { return }
+            let logging = LoggingTurnCompletion(model: smartTurn) { @Sendable [weak self] probability, seconds in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.microphoneGate === gate else { return }
                     self.lastTurnProbability = probability
                     let verdict = probability >= threshold ? "complete" : "hold"
                     self.appendLog("[Turn] p=\(String(format: "%.2f", probability)) \(verdict) after \(String(format: "%.1f", seconds))s of speech")
                 }
             }
             turnCompletion = logging
-            pipeline?.setTurnCompletion(logging)
+            pipeline.setTurnCompletion(logging)
         }
 
         player.onPlaybackFinished = { [weak self] in
-            guard let self, self.isRunning else { return }
+            guard let self, self.microphoneGate === gate else { return }
             self.pipeline?.resumeListening()
+            gate.setMuted(false)
             self.pipelineState = "listening"
             self.appendLog("Listening...")
         }
 
-        pipeline?.start()
+        pipeline.start()
         isRunning = true
-        debugMicBuffer = []
+        debugMicBuffer = OSAllocatedUnfairLock(initialState: [])
         debugTTSBuffer = []
         pipelineState = "listening"
         appendLog(turnCompletion != nil
             ? "Pipeline started with Smart Turn — pauses are confirmed by the end-of-turn classifier..."
             : "Pipeline started — speak into the mic...")
-        startMicrophone()
+        return gate.input(for: pipeline)
     }
 
     func stopPipeline() {
+        microphoneGate = nil
+        player.onPlaybackFinished = nil
         stopMicrophone()
+        player.stop()
         pipeline?.stop()
         pipeline = nil
         turnCompletion = nil
@@ -182,6 +206,17 @@ final class EchoViewModel {
     }
 
     // MARK: - Event Handling
+
+    // SpeechCore can call back on the input thread. A stopped session may
+    // still have events waiting on the main queue when a new one starts.
+    private nonisolated func eventHandler(for gate: EchoMicrophoneGate) -> (PipelineEvent) -> Void {
+        { [weak self] event in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.microphoneGate === gate else { return }
+                self.handleEvent(event)
+            }
+        }
+    }
 
     private func handleEvent(_ event: PipelineEvent) {
         switch event {
@@ -201,14 +236,19 @@ final class EchoViewModel {
             }
         case .transcriptionCompleted(let text, let language, _):
             pipelineState = "synthesizing..."
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                microphoneGate?.setMuted(true)
+            }
             lastTranscription = text
             lastLanguage = language ?? ""
             appendLog("[STT\(language.map { " [\($0)]" } ?? "")] \(text)")
         case .responseCreated:
             pipelineState = "speaking..."
+            microphoneGate?.setMuted(true)
             player.resetGeneration()
         case .responseInterrupted:
-            player.stop()
+            player.fadeOutAndStop()
+            microphoneGate?.setMuted(false)
             pipelineState = "listening"
         case .responseAudioDelta(let samples):
             debugTTSBuffer.append(contentsOf: samples)
@@ -220,14 +260,16 @@ final class EchoViewModel {
             break
         case .error(let msg):
             pipelineState = "error"
+            player.fadeOutAndStop()
             appendLog("[ERROR] \(msg)")
             pipeline?.resumeListening()
+            microphoneGate?.setMuted(false)
         }
     }
 
     // MARK: - Microphone
 
-    private func startMicrophone() {
+    private func startMicrophone(pushAudio: @escaping ([Float]) -> Void) {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
 
@@ -250,9 +292,36 @@ final class EchoViewModel {
             return
         }
 
+        installTap(on: inputNode, format: vpFormat, resampler: resampler,
+                   micBuffer: debugMicBuffer, pushAudio: pushAudio)
+
+        do {
+            try engine.start()
+            audioEngine = engine
+
+            let mixerRate = engine.mainMixerNode.outputFormat(forBus: 0).sampleRate
+            guard let playerFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: mixerRate,
+                channels: 1, interleaved: false
+            ) else { return }
+            player.attach(to: engine, format: playerFmt)
+            appendLog("[Mic] Started (\(Int(vpFormat.sampleRate))Hz, \(vpFormat.channelCount)ch)")
+        } catch {
+            appendLog("[Mic] Error: \(error.localizedDescription)")
+        }
+    }
+
+    // AVAudioEngine invokes the tap on its audio thread.
+    private nonisolated func installTap(
+        on inputNode: AVAudioInputNode, format vpFormat: AVAudioFormat,
+        resampler: AVAudioConverter, micBuffer: OSAllocatedUnfairLock<[Float]>,
+        pushAudio: @escaping ([Float]) -> Void
+    ) {
+        let monoFormat = resampler.inputFormat
+        let targetFormat = resampler.outputFormat
         var bufCount = 0
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: vpFormat) { [weak self] buffer, _ in
-            guard let self, let srcData = buffer.floatChannelData else { return }
+            guard let srcData = buffer.floatChannelData else { return }
             let frameLen = Int(buffer.frameLength)
             guard frameLen > 0 else { return }
 
@@ -272,31 +341,16 @@ final class EchoViewModel {
 
             bufCount += 1
             if bufCount <= 3 {
-                DispatchQueue.main.async {
-                    self.appendLog("[Mic] Buffer #\(bufCount): \(count) samples, RMS=\(String(format: "%.6f", rms))")
+                DispatchQueue.main.async { [weak self, bufCount] in
+                    self?.appendLog("[Mic] Buffer #\(bufCount): \(count) samples, RMS=\(String(format: "%.6f", rms))")
                 }
             }
             if bufCount % 5 == 0 {
-                DispatchQueue.main.async { self.vadLevel = min(rms / 0.05, 1.0) }
+                DispatchQueue.main.async { [weak self] in self?.vadLevel = min(rms / 0.05, 1.0) }
             }
 
-            self.debugMicBuffer.append(contentsOf: samples)
-            self.pipeline?.pushAudio(samples)
-        }
-
-        do {
-            try engine.start()
-            audioEngine = engine
-
-            let mixerRate = engine.mainMixerNode.outputFormat(forBus: 0).sampleRate
-            guard let playerFmt = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32, sampleRate: mixerRate,
-                channels: 1, interleaved: false
-            ) else { return }
-            player.attach(to: engine, format: playerFmt)
-            appendLog("[Mic] Started (\(Int(vpFormat.sampleRate))Hz, \(vpFormat.channelCount)ch)")
-        } catch {
-            appendLog("[Mic] Error: \(error.localizedDescription)")
+            micBuffer.withLock { $0.append(contentsOf: samples) }
+            pushAudio(samples)
         }
     }
 
@@ -312,21 +366,21 @@ final class EchoViewModel {
     // MARK: - Debug
 
     private func saveDebugFiles() {
-        let tmp = FileManager.default.temporaryDirectory
+        guard let tmp = debugDirectory else { return }
         for (buf, name, sr) in [
-            (debugMicBuffer, "echo_debug_mic.wav", 16000),
+            (debugMicBuffer.withLock { $0 }, "echo_debug_mic.wav", 16000),
             (debugTTSBuffer, "echo_debug_tts.wav", 24000),
         ] where !buf.isEmpty {
             let url = tmp.appendingPathComponent(name)
             try? WAVWriter.write(samples: buf, sampleRate: sr, to: url)
             appendLog("[Debug] Saved \(name) (\(String(format: "%.1f", Double(buf.count) / Double(sr)))s)")
         }
-        debugMicBuffer = []
+        debugMicBuffer.withLock { $0 = [] }
         debugTTSBuffer = []
     }
 
-    private static let logFileURL: URL = {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("echo_debug.log")
+    @ObservationIgnored private lazy var logFileURL: URL? = {
+        guard let url = debugDirectory?.appendingPathComponent("echo_debug.log") else { return nil }
         try? "".write(to: url, atomically: true, encoding: .utf8)
         return url
     }()
@@ -335,7 +389,7 @@ final class EchoViewModel {
         log.append(message)
         if log.count > 50 { log.removeFirst(log.count - 50) }
         let line = "[\(Date())] \(message)\n"
-        if let handle = try? FileHandle(forWritingTo: Self.logFileURL) {
+        if let logFileURL, let handle = try? FileHandle(forWritingTo: logFileURL) {
             handle.seekToEndOfFile()
             handle.write(line.data(using: .utf8)!)
             handle.closeFile()

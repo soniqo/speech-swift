@@ -77,12 +77,19 @@ public class CoreMLTextDecoder {
 
     /// Load decoder models from a directory containing
     /// ``embedding.mlmodelc``, ``decoder_part1.mlmodelc`` and ``decoder_part2.mlmodelc``.
+    ///
+    /// - Parameter embeddingComputeUnits: Compute units for the embedding
+    ///   lookup. `nil` uses `computeUnits`. Use `.cpuOnly` to skip Neural
+    ///   Engine compilation for the embedding model.
     public static func load(
         from directory: URL,
-        computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine)
+        computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
+        embeddingComputeUnits: MLComputeUnits? = nil
     ) throws -> CoreMLTextDecoder {
-        let config = MLModelConfiguration()
-        config.computeUnits = computeUnits
+        let configurations = makeConfigurations(
+            computeUnits: computeUnits,
+            embeddingComputeUnits: embeddingComputeUnits
+        )
 
         var maxSeq = 1024
         var vocabSize = 151936
@@ -119,9 +126,9 @@ public class CoreMLTextDecoder {
                 reason: "CoreML decoder_part2 not found in \(directory.path)")
         }
 
-        let embModel = try MLModel(contentsOf: embURL, configuration: config)
-        let p1Model = try MLModel(contentsOf: p1URL, configuration: config)
-        let p2Model = try MLModel(contentsOf: p2URL, configuration: config)
+        let embModel = try MLModel(contentsOf: embURL, configuration: configurations.embedding)
+        let p1Model = try MLModel(contentsOf: p1URL, configuration: configurations.decoder)
+        let p2Model = try MLModel(contentsOf: p2URL, configuration: configurations.decoder)
 
         return CoreMLTextDecoder(
             embeddingModel: embModel,
@@ -135,11 +142,16 @@ public class CoreMLTextDecoder {
     }
 
     /// Load from HuggingFace.
+    ///
+    /// - Parameter embeddingComputeUnits: Compute units for the embedding
+    ///   lookup. If omitted, the embedding uses `computeUnits`.
     public static func fromPretrained(
         modelId: String = defaultModelId,
         computeUnits: MLComputeUnits = CoreMLComputeUnitsResolver.resolved(default: .cpuAndNeuralEngine),
+        embeddingComputeUnits: MLComputeUnits? = nil,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
+        downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double, String) -> Void)? = nil
     ) async throws -> CoreMLTextDecoder {
         let cacheDir = try cacheDir ?? HuggingFaceDownloader.getCacheDirectory(for: modelId)
@@ -154,15 +166,30 @@ public class CoreMLTextDecoder {
                 "decoder_part2.mlmodelc/**",
                 "config.json",
             ],
-            offlineMode: offlineMode
+            offlineMode: offlineMode,
+            downloadOptions: downloadOptions
         ) { fraction in
             progressHandler?(fraction * 0.8, "Downloading CoreML decoder...")
         }
 
         progressHandler?(0.9, "Loading CoreML decoder...")
-        let decoder = try load(from: cacheDir, computeUnits: computeUnits)
+        let decoder = try load(from: cacheDir, computeUnits: computeUnits, embeddingComputeUnits: embeddingComputeUnits)
         progressHandler?(1.0, "Ready")
         return decoder
+    }
+
+    /// The compute units the embedding model was loaded with.
+    var embeddingComputeUnits: MLComputeUnits { embeddingModel.configuration.computeUnits }
+
+    static func makeConfigurations(
+        computeUnits: MLComputeUnits,
+        embeddingComputeUnits: MLComputeUnits?
+    ) -> (decoder: MLModelConfiguration, embedding: MLModelConfiguration) {
+        let decoder = MLModelConfiguration()
+        decoder.computeUnits = computeUnits
+        let embedding = MLModelConfiguration()
+        embedding.computeUnits = embeddingComputeUnits ?? computeUnits
+        return (decoder, embedding)
     }
 
     /// Warm up the three models so the first real call doesn't pay
@@ -252,8 +279,12 @@ public class CoreMLTextDecoder {
     /// (embedding lookup, part1 hidden) may come back as Float16 with
     /// padded strides on ANE; a raw ``assumingMemoryBound(to: Float)``
     /// copy would then read garbage.
-    private static func copyRow(from src: MLMultiArray, sourceRow: Int, hidden: Int,
-                                to dst: UnsafeMutablePointer<Float>, destSlot: Int) {
+    ///
+    /// Exposed ``internal`` (not ``private``) so
+    /// ``CoreMLEmbeddingExtractionTests`` can pin the dtype/stride
+    /// behaviour without instantiating the three CoreML models.
+    static func copyRow(from src: MLMultiArray, sourceRow: Int, hidden: Int,
+                        to dst: UnsafeMutablePointer<Float>, destSlot: Int) {
         let rowStride = src.strides.count >= 2 ? src.strides[src.strides.count - 2].intValue : hidden
         let lastStride = src.strides.last?.intValue ?? 1
         let base = sourceRow * rowStride
@@ -265,9 +296,17 @@ public class CoreMLTextDecoder {
         case .float32:
             let p = src.dataPointer.assumingMemoryBound(to: Float.self)
             for j in 0..<hidden { dst[dstBase + j] = p[base + j * lastStride] }
+        case .double:
+            let p = src.dataPointer.assumingMemoryBound(to: Float64.self)
+            for j in 0..<hidden { dst[dstBase + j] = Float(p[base + j * lastStride]) }
         default:
-            let p = src.dataPointer.assumingMemoryBound(to: Float.self)
-            for j in 0..<hidden { dst[dstBase + j] = p[base + j * lastStride] }
+            // Never reinterpret an unknown dtype as Float32 — that is the
+            // defect this file already shipped once. Callers that can throw
+            // reject the dtype in ``validateEmbeddingSource`` before reaching
+            // here; this non-throwing path zero-fills instead, which surfaces
+            // as an obviously empty transcript rather than as the fluent
+            // fabrication a misread produces.
+            for j in 0..<hidden { dst[dstBase + j] = 0 }
         }
     }
 
@@ -281,14 +320,11 @@ public class CoreMLTextDecoder {
     public func decoderPrefill(embeddings: MLMultiArray, realCount n: Int) throws -> MLMultiArray {
         precondition(n > 0 && n <= batchSize,
                      "realCount \(n) must be in 1...\(batchSize)")
+        try Self.validateEmbeddingSource(embeddings, hidden: hiddenSize, requiredRows: n)
         let bufs = try writeChunk(realEmbeddingsSource: { (slot, dstPtr) in
-            let srcPtr = embeddings.dataPointer.assumingMemoryBound(to: Float.self)
             for t in 0..<n {
-                let srcOff = t * self.hiddenSize
-                let dstOff = (slot + t) * self.hiddenSize
-                for j in 0..<self.hiddenSize {
-                    dstPtr[dstOff + j] = srcPtr[srcOff + j]
-                }
+                Self.copyRow(from: embeddings, sourceRow: t, hidden: self.hiddenSize,
+                             to: dstPtr, destSlot: slot + t)
             }
         }, realCount: n)
         return try runParts(embeds: bufs.embeds, positions: bufs.positions, mask: bufs.mask)
@@ -467,9 +503,12 @@ public class CoreMLTextDecoder {
         case .float32:
             let ptr = logits.dataPointer.assumingMemoryBound(to: Float.self)
             return ptr[i]
+        case .double:
+            let ptr = logits.dataPointer.assumingMemoryBound(to: Float64.self)
+            return Float(ptr[i])
         default:
-            let ptr = logits.dataPointer.assumingMemoryBound(to: Float.self)
-            return ptr[i]
+            // See ``copyRow`` — an unknown dtype is not reinterpreted.
+            return -.infinity
         }
     }
 
@@ -510,16 +549,21 @@ public class CoreMLTextDecoder {
                     maxIdx = Int32(i)
                 }
             }
-        default:
-            let ptr = logits.dataPointer.assumingMemoryBound(to: Float.self)
+        case .double:
+            let ptr = logits.dataPointer.assumingMemoryBound(to: Float64.self)
             for i in 0..<vocab where i != skipIdx {
-                let val = ptr[i * lastStride]
+                let val = Float(ptr[i * lastStride])
                 if val.isNaN { nanCount += 1; continue }
                 if val > maxVal {
                     maxVal = val
                     maxIdx = Int32(i)
                 }
             }
+        default:
+            // See ``copyRow`` — an unknown dtype is not reinterpreted. Token 0
+            // is returned so the caller produces visibly wrong output instead
+            // of a plausible transcript decoded from misread memory.
+            return 0
         }
 
         return maxIdx
@@ -542,15 +586,107 @@ public class CoreMLTextDecoder {
 
     /// Extract audio embedding at index from MLMultiArray (no MLX dependency).
     public func audioEmbeddingFromMultiArray(_ embeddings: MLMultiArray, at index: Int) throws -> MLMultiArray {
-        let hidden = embeddings.shape[2].intValue
-        let result = try MLMultiArray(shape: [1, 1, hidden as NSNumber], dataType: .float32)
-        let srcPtr = embeddings.dataPointer.assumingMemoryBound(to: Float.self)
-        let dstPtr = result.dataPointer.assumingMemoryBound(to: Float.self)
-        let offset = index * hidden
-        for i in 0..<hidden {
-            dstPtr[i] = srcPtr[offset + i]
+        let shape = embeddings.shape.map { $0.intValue }
+        guard let hidden = shape.last, hidden > 0 else {
+            throw AudioModelError.inferenceFailed(
+                operation: "CoreML audio embedding",
+                reason: "Embeddings have no trailing dimension (shape \(shape))")
         }
+        return try Self.extractRow(from: embeddings, at: index, hidden: hidden)
+    }
+
+    /// Bulk-copy the first ``count`` embedding rows into one contiguous
+    /// Float32 buffer, ready for
+    /// ``decoderPrefill(flatEmbeddings:offset:realCount:)``.
+    ///
+    /// This is how the background-safe path gets encoder output into the
+    /// decoder: dtype- and stride-aware, MLX-free, and one call instead of
+    /// a fixed-T ANE dispatch per audio token.
+    public func audioEmbeddingsToFloatArray(_ embeddings: MLMultiArray, count: Int) throws -> [Float] {
+        try Self.extractRows(from: embeddings, count: count, hidden: hiddenSize)
+    }
+
+    // MARK: - Internal: embedding extraction
+
+    /// Copy row ``index`` into a fresh ``[1, 1, hidden]`` Float32 array.
+    ///
+    /// Reads through ``copyRow``, so a Float16 or strided encoder output is
+    /// converted rather than reinterpreted. The previous
+    /// ``assumingMemoryBound(to: Float.self)`` read walked the buffer at
+    /// twice the real element stride against the Float16 encoder output,
+    /// which both returned garbage and ran off the end of the allocation
+    /// past row 194 of 390 (~15 s of audio).
+    ///
+    /// ``internal`` so ``CoreMLEmbeddingExtractionTests`` can pin this
+    /// without instantiating the three CoreML models.
+    static func extractRow(from embeddings: MLMultiArray, at index: Int, hidden: Int) throws -> MLMultiArray {
+        guard index >= 0 else {
+            throw AudioModelError.inferenceFailed(
+                operation: "CoreML audio embedding",
+                reason: "Negative embedding index \(index)")
+        }
+        try validateEmbeddingSource(embeddings, hidden: hidden, requiredRows: index + 1)
+
+        let result = try MLMultiArray(shape: [1, 1, hidden as NSNumber], dataType: .float32)
+        let dstPtr = result.dataPointer.assumingMemoryBound(to: Float.self)
+        copyRow(from: embeddings, sourceRow: index, hidden: hidden, to: dstPtr, destSlot: 0)
         return result
+    }
+
+    /// Copy the first ``count`` rows into a contiguous row-major Float32 buffer.
+    static func extractRows(from embeddings: MLMultiArray, count: Int, hidden: Int) throws -> [Float] {
+        try validateEmbeddingSource(embeddings, hidden: hidden, requiredRows: count)
+        guard count > 0 else { return [] }
+
+        var out = [Float](repeating: 0, count: count * hidden)
+        out.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for row in 0..<count {
+                copyRow(from: embeddings, sourceRow: row, hidden: hidden,
+                        to: base, destSlot: row)
+            }
+        }
+        return out
+    }
+
+    /// Reject an embeddings buffer that cannot supply ``requiredRows`` rows
+    /// of ``hidden`` values.
+    ///
+    /// Catches the two ways a CoreML output has silently gone out of bounds
+    /// on this path: a model reporting more real tokens than its own output
+    /// tensor holds, and a trailing dimension that disagrees with the
+    /// decoder's hidden size. The dtype/stride hazard is ``copyRow``'s job.
+    static func validateEmbeddingSource(
+        _ embeddings: MLMultiArray, hidden: Int, requiredRows: Int
+    ) throws {
+        switch embeddings.dataType {
+        case .float16, .float32, .double:
+            break
+        default:
+            throw AudioModelError.inferenceFailed(
+                operation: "CoreML audio embedding",
+                reason: "Unsupported embeddings dtype (raw \(embeddings.dataType.rawValue)) — "
+                    + "expected Float16, Float32 or Float64. Reading it as Float32 would "
+                    + "silently corrupt every value.")
+        }
+
+        let shape = embeddings.shape.map { $0.intValue }
+        guard let last = shape.last, last == hidden else {
+            throw AudioModelError.inferenceFailed(
+                operation: "CoreML audio embedding",
+                reason: "Embedding width mismatch: buffer shape \(shape) does not end in hidden size \(hidden)")
+        }
+        let rows = shape.count >= 2 ? shape[shape.count - 2] : 1
+        guard requiredRows >= 0 else {
+            throw AudioModelError.inferenceFailed(
+                operation: "CoreML audio embedding",
+                reason: "Negative row count \(requiredRows)")
+        }
+        guard requiredRows <= rows else {
+            throw AudioModelError.inferenceFailed(
+                operation: "CoreML audio embedding",
+                reason: "Requested \(requiredRows) embedding rows but buffer shape \(shape) holds \(rows)")
+        }
     }
 
     // MARK: - Helpers

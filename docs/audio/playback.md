@@ -250,7 +250,7 @@ PlayerNode is gap-prone for streaming TTS because each buffer must be scheduled 
 
 - **Speak tab (standalone TTS playback)**: Uses `AVAudioSourceNode` with the ring buffer architecture described above. No microphone is active, so AEC is irrelevant. The render callback guarantees gap-free audio even when TTS chunk timing is uneven.
 
-- **Echo tab (full-duplex voice pipeline)**: Uses `AVAudioPlayerNode` because AEC is essential — without it, the microphone picks up TTS output and feeds it back into the pipeline as a new utterance, creating an infinite echo loop. The pre-buffer strategy mitigates the gap risk by accumulating enough audio before playback starts.
+- **Echo tab** uses `StreamingAudioPlayer` with an `AVAudioSourceNode` attached to the microphone’s engine. The demo disables interruptions. From a nonempty transcription or the start of a response until playback finishes, the input tap sends an equal number of silent samples to `VoicePipeline`. This preserves timing without letting the speaker output start another turn. When the player drains, Echo resumes listening. A reset invalidates any queued completion from the previous reply.
 
 - **`speech voice-chat`**: Uses `FullDuplexAudioIO`, which owns one
   `AVAudioEngine` for both microphone capture and an `AVAudioPlayerNode`.
@@ -324,3 +324,19 @@ engine.connect(playerNode, to: engine.mainMixerNode, format: monoFormat)
 ```
 
 The engine's main mixer node automatically upmixes mono to stereo (or whatever the output hardware expects). This happens transparently — no manual channel mapping is needed. The mixer applies equal-power panning, placing the mono signal equally in both left and right channels.
+
+## Playback overflow
+
+Generated audio that exceeds the ring's free capacity is retained in an ordered
+overflow queue and drained by the render consumer. The ring capacity is a fast
+buffer size, not a maximum response duration. Large complete waveforms remain
+resident until consumed or reset; the synchronous scheduling API does not
+provide a producer memory budget. Resetting or stopping clears overflow too.
+This preserves all accepted samples and final words when synthesis runs ahead
+of playback. See [runtime contracts](../inference/model-runtime.md).
+
+
+`StreamingAudioPlayer.skipInitialSilence` defaults to `true` for codec warmup
+filtering. Set it to `false` when quiet leading chunks belong to the utterance.
+The Voxtral CLI streaming path uses this setting so playback accepts every chunk,
+with a 160 ms prebuffer. WAV output always preserves the unmodified PCM samples.
