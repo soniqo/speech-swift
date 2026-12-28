@@ -8,6 +8,24 @@ import Foundation
 /// every CI shard.
 final class Qwen3MemoryGuardTests: XCTestCase {
 
+    func testWiredMemoryPolicyLeavesIOSLimitAlone() {
+        var calls = 0
+        Qwen3ASRMemory.configureWiredMemory(isIOS: true) { calls += 1 }
+        XCTAssertEqual(calls, 0)
+        Qwen3ASRMemory.configureWiredMemory(isIOS: false) { calls += 1 }
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testWiredMemoryDefaultForCurrentPlatform() {
+        var pinned = false
+        Qwen3ASRMemory.configureWiredMemory { pinned = true }
+        #if os(iOS)
+        XCTAssertFalse(pinned)
+        #else
+        XCTAssertTrue(pinned)
+        #endif
+    }
+
     // MARK: - cacheLimitForLarge
 
     func testCacheLimitForLarge_8GBMacReturnsQuarterRAM() {

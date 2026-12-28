@@ -280,18 +280,29 @@ public class Qwen3ASRModel {
     /// when the caller hasn't customized `noRepeatNgramSize`, the options
     /// are escalated to engage the no-repeat-n-gram slow path. Short clips
     /// are unaffected; explicit caller settings are honoured.
+    ///
+    /// Returns an empty string on a reported MLX error. Use
+    /// `transcribeThrowing` to distinguish a failure from silence.
     public func transcribe(
         audio: [Float],
         sampleRate: Int = 16000,
         options: Qwen3DecodingOptions
     ) -> String {
-        transcribe(
-            audio: audio, sampleRate: sampleRate, options: options,
-            checkCancellation: {})
+        do {
+            return try transcribe(
+                audio: audio, sampleRate: sampleRate, options: options,
+                checkCancellation: {})
+        } catch {
+            // Diagnostics must never become part of a transcript.
+            AudioLog.inference.error(
+                "Qwen3-ASR transcription failed: \(error.localizedDescription, privacy: .private)")
+            return ""
+        }
     }
 
     /// Throwing entry point that validates model readiness and cooperatively
     /// observes cancellation using the native cancellation-aware decoder.
+    /// Propagates MLX errors reported during single-recording inference.
     public func transcribeThrowing(
         audio: [Float],
         sampleRate: Int = 16000,
@@ -338,40 +349,43 @@ public class Qwen3ASRModel {
         sampleRate: Int,
         options: Qwen3DecodingOptions,
         checkCancellation: () throws -> Void
-    ) rethrows -> String {
+    ) throws -> String {
         try checkCancellation()
         let durationSeconds = sampleRate > 0
             ? Double(audio.count) / Double(sampleRate)
             : 0.0
         let effective = options.adaptedFor(audioDurationSeconds: durationSeconds)
 
-        let melFeatures = featureExtractor.process(audio, sampleRate: sampleRate)
-        try checkCancellation()
-        let batchedFeatures = melFeatures.expandedDimensions(axis: 0)
-        var audioEmbeds = audioEncoder(batchedFeatures)
-        audioEmbeds = audioEmbeds.expandedDimensions(axis: 0)
-        guard let textDecoder = textDecoder else {
-            let shape = audioEmbeds.shape
-            return "[Audio encoded: \(shape)] - Text decoder not loaded"
+        // Scope MLX's handler to this call. It can surface errors reported
+        // through MLX, but cannot intercept native faults such as SIGSEGV.
+        return try withError { errors in
+            let melFeatures = featureExtractor.process(audio, sampleRate: sampleRate)
+            try errors.check()
+            try checkCancellation()
+            let batchedFeatures = melFeatures.expandedDimensions(axis: 0)
+            var audioEmbeds = audioEncoder(batchedFeatures)
+            try errors.check()
+            audioEmbeds = audioEmbeds.expandedDimensions(axis: 0)
+            guard let textDecoder = textDecoder else {
+                let shape = audioEmbeds.shape
+                return "[Audio encoded: \(shape)] - Text decoder not loaded"
+            }
+            return try generateText(
+                audioEmbeds: audioEmbeds,
+                textDecoder: textDecoder,
+                language: effective.language,
+                maxTokens: effective.maxTokens,
+                context: effective.context,
+                decodingOptions: effective,
+                checkMLX: errors.check,
+                checkCancellation: checkCancellation
+            )
         }
-        return try generateText(
-            audioEmbeds: audioEmbeds,
-            textDecoder: textDecoder,
-            language: effective.language,
-            maxTokens: effective.maxTokens,
-            context: effective.context,
-            decodingOptions: effective,
-            checkCancellation: checkCancellation
-        )
     }
 
     /// Transcribe audio to text
     ///
-    /// Long-input adaptive decoding: the legacy overload constructs a
-    /// default `Qwen3DecodingOptions` and routes through the same
-    /// length-gated escalation as the options-based path. Callers who pin
-    /// `noRepeatNgramSize` via `Qwen3DecodingOptions` directly are out of
-    /// scope here (they reach the other overload).
+    /// Uses the same adaptive decoding and MLX error handling as the options overload.
     public func transcribe(
         audio: [Float],
         sampleRate: Int = 16000,
@@ -379,56 +393,10 @@ public class Qwen3ASRModel {
         maxTokens: Int = 448,
         context: String? = nil
     ) -> String {
-        let durationSeconds = sampleRate > 0
-            ? Double(audio.count) / Double(sampleRate)
-            : 0.0
-        let baseOptions = Qwen3DecodingOptions(
-            maxTokens: maxTokens, language: language, context: context)
-        let effective = baseOptions.adaptedFor(audioDurationSeconds: durationSeconds)
-
-        // Extract mel features
-        let melFeatures = featureExtractor.process(audio, sampleRate: sampleRate)
-
-        // Add batch dimension: [mel, time] -> [1, mel, time]
-        let batchedFeatures = melFeatures.expandedDimensions(axis: 0)
-
-        // Encode audio - returns [time, features] without batch dim (matching Python)
-        var audioEmbeds = audioEncoder(batchedFeatures)
-
-        // Add batch dimension for consistency: [time, features] -> [1, time, features]
-        audioEmbeds = audioEmbeds.expandedDimensions(axis: 0)
-
-        // Check if text decoder is loaded
-        guard let textDecoder = textDecoder else {
-            let shape = audioEmbeds.shape
-            return "[Audio encoded: \(shape)] - Text decoder not loaded"
-        }
-
-        // Long-form audio that triggered escalation routes through the
-        // options-aware codepath (which calls `isGreedyFastPath` and falls
-        // out to `generateSlow`); short clips with default greedy take the
-        // legacy fast-path call shape, bit-identical to today.
-        // Mirror `isGreedyFastPath` exactly so the two routes stay in sync
-        // even if a fourth decoder knob is added later.
-        if !Self.isGreedyFastPath(effective) {
-            return generateText(
-                audioEmbeds: audioEmbeds,
-                textDecoder: textDecoder,
-                language: effective.language,
-                maxTokens: effective.maxTokens,
-                context: effective.context,
-                decodingOptions: effective,
-                checkCancellation: {}
-            )
-        }
-        return generateText(
-            audioEmbeds: audioEmbeds,
-            textDecoder: textDecoder,
-            language: effective.language,
-            maxTokens: effective.maxTokens,
-            context: effective.context,
-            checkCancellation: {}
-        )
+        transcribe(
+            audio: audio, sampleRate: sampleRate,
+            options: Qwen3DecodingOptions(
+                maxTokens: maxTokens, language: language, context: context))
     }
 
     /// Generate text from audio embeddings.
@@ -453,6 +421,7 @@ public class Qwen3ASRModel {
         maxTokens: Int,
         context: String? = nil,
         decodingOptions: Qwen3DecodingOptions = Qwen3DecodingOptions(),
+        checkMLX: (() throws -> Void)? = nil,
         checkCancellation: () throws -> Void
     ) rethrows -> String {
         defer {
@@ -465,7 +434,8 @@ public class Qwen3ASRModel {
         return try generateTextImpl(
             audioEmbeds: audioEmbeds, textDecoder: textDecoder,
             language: language, maxTokens: maxTokens, context: context,
-            decodingOptions: decodingOptions, checkCancellation: checkCancellation)
+            decodingOptions: decodingOptions, checkMLX: checkMLX,
+            checkCancellation: checkCancellation)
     }
 
     private func generateTextImpl(
@@ -475,6 +445,7 @@ public class Qwen3ASRModel {
         maxTokens: Int,
         context: String?,
         decodingOptions: Qwen3DecodingOptions,
+        checkMLX: (() throws -> Void)?,
         checkCancellation: () throws -> Void
     ) rethrows -> String {
         let T = Qwen3ASRTokens.self
@@ -525,6 +496,7 @@ public class Qwen3ASRModel {
         let afterAudio = inputEmbeds[0..., audioEndIndex..., 0...]
 
         inputEmbeds = concatenated([beforeAudio, audioEmbedsTyped, afterAudio], axis: 1)
+        try checkMLX?()
 
         // Initialize KV cache
         var cache: [(MLXArray, MLXArray)]? = nil
@@ -539,6 +511,7 @@ public class Qwen3ASRModel {
         // First pass: process the full input embeddings
         try checkCancellation()
         let (hiddenStates, newCache) = textDecoder(inputsEmbeds: inputEmbeds, cache: cache)
+        try checkMLX?()
         cache = newCache
 
         // Get logits from the last position using embedding as LM head (tied weights)
@@ -552,6 +525,7 @@ public class Qwen3ASRModel {
         // legacy slow path stays on the per-token CPU sync because it pulls
         // the full logits tensor to CPU for repetition / n-gram / temperature
         // manipulation, which would defeat the overlap.
+        try checkMLX?()
         let generatedTokens: [Int32]
         if Self.isGreedyFastPath(decodingOptions) {
             generatedTokens = try Self.generateGreedyAsyncEval(
@@ -559,6 +533,7 @@ public class Qwen3ASRModel {
                 initialLogits: logits,
                 cache: cache!,
                 maxTokens: maxTokens,
+                checkMLX: checkMLX,
                 checkCancellation: checkCancellation
             )
         } else {
@@ -569,6 +544,7 @@ public class Qwen3ASRModel {
                 maxTokens: maxTokens,
                 options: decodingOptions,
                 hotwordCursor: tokenizer.flatMap { decodingOptions.hotwords?.makeCursor(tokenizer: $0) },
+                checkMLX: checkMLX,
                 checkCancellation: checkCancellation
             )
         }
@@ -668,6 +644,7 @@ public class Qwen3ASRModel {
         initialLogits: MLXArray,
         cache initialCache: [(MLXArray, MLXArray)],
         maxTokens: Int,
+        checkMLX: (() throws -> Void)? = nil,
         checkCancellation: () throws -> Void
     ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
@@ -689,6 +666,7 @@ public class Qwen3ASRModel {
         // Kick off the GPU on the first token (and the prefill cache that
         // step 1's graph will read from).
         asyncEval(nextTokenArr, cache)
+        try checkMLX?()
 
         let eosToken = Int32(Qwen3ASRTokens.eosTokenId)
 
@@ -708,6 +686,7 @@ public class Qwen3ASRModel {
                     nextTokenArr.expandedDimensions(axis: 0).expandedDimensions(axis: 0)
                 )
                 let (hiddenN1, newCacheN1) = textDecoder(inputsEmbeds: nextEmbed, cache: cache)
+                try checkMLX?()
                 let lastHiddenN1 = hiddenN1[0..., (-1)..., .ellipsis]
                 let logitsN1 = textDecoder.embedTokens.asLinear(lastHiddenN1)
                 let argN1 = argMax(logitsN1, axis: -1).squeezed().asType(.int32)
@@ -722,6 +701,7 @@ public class Qwen3ASRModel {
             // very likely finished N already, and the cost of this call
             // shrinks to a host-side memcpy of one int32 — which itself
             // overlaps with the in-flight N+1 forward pass.
+            try evaluateForRead(nextTokenArr, checkMLX: checkMLX)
             let nextToken = nextTokenArr.item(Int32.self)
             // Match the legacy loop semantics exactly: append the token
             // first, *then* break on EOS. The legacy loop emitted EOS
@@ -1068,6 +1048,7 @@ public class Qwen3ASRModel {
         maxTokens: Int,
         options: Qwen3DecodingOptions,
         hotwordCursor: HotwordTrie.Cursor? = nil,
+        checkMLX: (() throws -> Void)? = nil,
         checkCancellation: () throws -> Void
     ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
@@ -1080,11 +1061,12 @@ public class Qwen3ASRModel {
         // then per loop iteration after the EOS exit so natural termination
         // never runs an extra checkpoint.
         try checkCancellation()
-        var nextToken = Self.pickNextToken(
+        var nextToken = try Self.pickNextToken(
             logits: initialLogits,
             generatedSoFar: generatedTokens,
             options: options,
-            hotwordCursor: cursor
+            hotwordCursor: cursor,
+            checkMLX: checkMLX
         )
         generatedTokens.append(nextToken)
 
@@ -1096,16 +1078,18 @@ public class Qwen3ASRModel {
                 MLXArray([nextToken]).expandedDimensions(axis: 0)
             )
             let (hiddenStates, newCache) = textDecoder(inputsEmbeds: tokenEmbeds, cache: cache)
+            try checkMLX?()
             cache = newCache
 
             let lastHiddenNext = hiddenStates[0..., (-1)..., .ellipsis]
             let logits = textDecoder.embedTokens.asLinear(lastHiddenNext)
             cursor?.advance(token: Int(nextToken))
-            nextToken = Self.pickNextToken(
+            nextToken = try Self.pickNextToken(
                 logits: logits,
                 generatedSoFar: generatedTokens,
                 options: options,
-                hotwordCursor: cursor
+                hotwordCursor: cursor,
+                checkMLX: checkMLX
             )
             generatedTokens.append(nextToken)
         }
@@ -1113,6 +1097,18 @@ public class Qwen3ASRModel {
     }
 
     // MARK: - Decoder knobs
+
+    /// MLX's item and asArray methods evaluate a lazy tensor and then read
+    /// its storage. Check for failures before touching that storage. Callers
+    /// without a scoped handler keep their original evaluation path.
+    private static func evaluateForRead(
+        _ array: MLXArray, checkMLX: (() throws -> Void)?
+    ) rethrows {
+        guard checkMLX != nil else { return }
+        try checkMLX?()
+        array.eval()
+        try checkMLX?()
+    }
 
     /// Pick the next token from a logits tensor, applying repetition
     /// penalty, phrase bias, no-repeat n-gram masking, and optional temperature sampling.
@@ -1130,8 +1126,10 @@ public class Qwen3ASRModel {
         logits: MLXArray,
         generatedSoFar: [Int32],
         options: Qwen3DecodingOptions,
-        hotwordCursor: HotwordTrie.Cursor? = nil
-    ) -> Int32 {
+        hotwordCursor: HotwordTrie.Cursor? = nil,
+        checkMLX: (() throws -> Void)? = nil
+    ) rethrows -> Int32 {
+        try checkMLX?()
         // Fast path — pure greedy, no modifications.
         if hotwordCursor == nil && isGreedyFastPath(options) {
             return argMax(logits, axis: -1).squeezed().item(Int32.self)
@@ -1140,6 +1138,7 @@ public class Qwen3ASRModel {
         // Pull logits to CPU. `logits` is [1, 1, vocabSize]; after squeeze
         // and conversion we have a plain `[Float]` of length vocabSize.
         let flat = logits.squeezed().asType(.float32)
+        try evaluateForRead(flat, checkMLX: checkMLX)
         let vocabSize = flat.size
         var scores: [Float] = flat.asArray(Float.self)
         precondition(scores.count == vocabSize, "pickNextToken: vocab size mismatch")
@@ -1292,6 +1291,20 @@ public enum ASRModelSize {
 // MARK: - Memory guards (Bug 4b/4f support)
 
 internal enum Qwen3ASRMemory {
+    #if os(iOS)
+    static let runningOnIOS = true
+    #else
+    static let runningOnIOS = false
+    #endif
+
+    // The device-wide Metal working set is not an iOS app memory budget.
+    // Leave the caller's wired limit alone, including any explicit override.
+    static func configureWiredMemory(
+        isIOS: Bool = runningOnIOS, pin: () -> Void = { MetalBudget.pinMemory() }
+    ) {
+        if !isIOS { pin() }
+    }
+
     /// Threshold below which the 1.7B variant triggers a load-time RAM
     /// warning. Total physical memory is the pragmatic signal — observed
     /// hangs cluster on 8/16 GB Macs with other apps open; 24 GB+ has
@@ -1485,7 +1498,7 @@ public extension Qwen3ASRModel {
             try WeightLoader.loadTextDecoderWeights(into: textDecoder, from: weightFiles)
         }
 
-        MetalBudget.pinMemory()
+        Qwen3ASRMemory.configureWiredMemory()
 
         // Register both variants in the process-wide budget. The shared
         // coordinator preserves the tightest live ceiling and the caller's

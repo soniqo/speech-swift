@@ -148,6 +148,8 @@ let text = model.transcribe(
 )
 ```
 
+For single recordings, use `try model.transcribeThrowing(audio: audio, sampleRate: 16000)` to distinguish an MLX error from silence. If MLX reports an error, `transcribe(...)` returns an empty string. On iOS, loading Qwen3-ASR no longer pins GPU memory automatically.
+
 The legacy overload `transcribe(audio:sampleRate:language:maxTokens:context:)`
 remains available and forwards into the new path with default options.
 
