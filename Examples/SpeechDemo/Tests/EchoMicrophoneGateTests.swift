@@ -4,19 +4,20 @@ import XCTest
 
 final class EchoMicrophoneGateTests: XCTestCase {
     func testMutedInputPreservesTimingWithSilence() {
+        let gate = EchoMicrophoneGate()
         let samples: [Float] = [0.2, -0.4, 0.6]
-
-        XCTAssertEqual(
-            EchoMicrophoneGate.samplesToPush(samples, muted: true),
-            [0, 0, 0])
+        gate.setMuted(true)
+        XCTAssertEqual(gate.samplesToPush(samples), [0, 0, 0])
+        XCTAssertEqual(gate.samplesToPush([]), [])
     }
 
-    func testUnmutedInputPassesThrough() {
+    func testUnmutedInputPassesThroughAfterPlayback() {
+        let gate = EchoMicrophoneGate()
         let samples: [Float] = [0.2, -0.4, 0.6]
-
-        XCTAssertEqual(
-            EchoMicrophoneGate.samplesToPush(samples, muted: false),
-            samples)
+        XCTAssertEqual(gate.samplesToPush(samples), samples)
+        gate.setMuted(true)
+        gate.setMuted(false)
+        XCTAssertEqual(gate.samplesToPush(samples), samples)
     }
 }
 #endif

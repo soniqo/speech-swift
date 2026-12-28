@@ -1,9 +1,24 @@
-import Foundation
+#if os(macOS)
+import os
+import SpeechCore
 
-/// Keeps speaker playback out of the VAD stream while preserving audio timing.
-struct EchoMicrophoneGate {
-    static func samplesToPush(_ samples: [Float], muted: Bool) -> [Float] {
-        guard muted else { return samples }
-        return [Float](repeating: 0, count: samples.count)
+/// One gate per Echo session. The main actor changes it while the input tap reads it.
+final class EchoMicrophoneGate: Sendable {
+    private let muted = OSAllocatedUnfairLock(initialState: false)
+
+    func setMuted(_ value: Bool) {
+        muted.withLock { $0 = value }
+    }
+
+    /// Bind one session to its tap without capturing the main-actor view model.
+    func input(for pipeline: VoicePipeline) -> ([Float]) -> Void {
+        { samples in pipeline.pushAudio(self.samplesToPush(samples)) }
+    }
+
+    /// Keep the pipeline's audio clock running even while suppressing speaker output.
+    func samplesToPush(_ samples: [Float]) -> [Float] {
+        let silence = muted.withLock { $0 }
+        return silence ? [Float](repeating: 0, count: samples.count) : samples
     }
 }
+#endif

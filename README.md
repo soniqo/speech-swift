@@ -357,7 +357,7 @@ make build
 - **[iOSEchoDemo](Examples/iOSEchoDemo/)** — iOS echo demo (Parakeet ASR + Kokoro TTS). Device and simulator.
 - **[PersonaPlexDemo](Examples/PersonaPlexDemo/)** — Conversational voice assistant with mic input, VAD, and multi-turn context. macOS. RTF ~0.94 on M2 Max (faster than real-time).
 - **[Soniqo VoiceChat CLI](docs/inference/voicechat.md)** ([guide](https://soniqo.audio/guides/speech-to-speech)) — Native full-duplex Nemotron 11B terminal assistant with live RNN-T captions, model-driven turn-taking, adaptive EAR-TTS detail, and optional MCP tools. The included Apple Reminders configuration exposes only create, list, and update operations.
-- **[SpeechDemo](Examples/SpeechDemo/)** — Dictation and TTS synthesis in a tabbed interface. macOS.
+- **[SpeechDemo](Examples/SpeechDemo/)** — Use Dictate, Speak, and Echo on macOS. In Echo, wait for each reply to finish before speaking again.
 
 Run the VoiceChat reminders demo after a release build:
 

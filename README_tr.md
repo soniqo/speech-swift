@@ -350,7 +350,7 @@ make build
 - **[iOSEchoDemo](Examples/iOSEchoDemo/)** — iOS yankı demosu (Parakeet ASR + Kokoro TTS). Cihaz ve simülatör.
 - **[PersonaPlexDemo](Examples/PersonaPlexDemo/)** — Mikrofon girişi, VAD ve çok turlu bağlam ile konuşmacı sesli asistan. macOS. M2 Max üzerinde RTF ~0.94 (gerçek zamandan hızlı).
 - **[Soniqo VoiceChat CLI](docs/inference/voicechat.md)** ([kılavuz](https://soniqo.audio/tr/guides/speech-to-speech)) — Canlı RNN-T altyazıları, model tabanlı sıra alma, uyarlanabilir EAR-TTS ayrıntısı ve isteğe bağlı MCP araçları sunan yerel tam çift yönlü Nemotron 11B terminal asistanı. Birlikte gelen Apple Reminders yapılandırması yalnızca oluşturma, listeleme ve güncelleme işlemlerini açar.
-- **[SpeechDemo](Examples/SpeechDemo/)** — Sekmeli arayüzde dikte ve TTS sentezi. macOS.
+- **[SpeechDemo](Examples/SpeechDemo/)** — macOS’te Dictate, Speak ve Echo’yu kullanın. Echo’da tekrar konuşmadan önce her yanıtın bitmesini bekleyin.
 
 Release derlemesinden sonra VoiceChat hatırlatıcı demosunu çalıştırın:
 

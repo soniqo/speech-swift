@@ -420,7 +420,7 @@ make build
 - **[iOSEchoDemo](Examples/iOSEchoDemo/)** — عرض صدى iOS (Parakeet ASR + Kokoro TTS). للجهاز والمحاكي.
 - **[PersonaPlexDemo](Examples/PersonaPlexDemo/)** — مساعد صوتي محادثاتي مع إدخال ميكروفون، VAD، وسياق متعدد الأدوار. macOS. RTF ~0.94 على M2 Max (أسرع من الزمن الحقيقي).
 - **[Soniqo VoiceChat CLI](docs/inference/voicechat.md)** ([الدليل](https://soniqo.audio/ar/guides/speech-to-speech)) — مساعد طرفية Nemotron 11B مزدوج بالكامل مع نصوص RNN-T مباشرة، وإدارة أدوار يقودها النموذج، وتفاصيل EAR-TTS تكيفية، وأدوات MCP اختيارية. لا يتيح إعداد Apple Reminders المرفق سوى الإنشاء والعرض والتحديث.
-- **[SpeechDemo](Examples/SpeechDemo/)** — إملاء وتوليد TTS في واجهة بعلامات تبويب. macOS.
+- **[SpeechDemo](Examples/SpeechDemo/)** — استخدم Dictate وSpeak وEcho على macOS. في Echo، انتظر حتى ينتهي كل رد قبل أن تتحدث مجددًا.
 
 شغّل عرض تذكيرات VoiceChat بعد بناء إصدار release:
 
