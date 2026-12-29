@@ -218,10 +218,10 @@ Non-autoregressive — no sampling loop, latency scales linearly with output len
 
 ## Compute Unit Override
 
-`fromPretrained(computeUnits:)` selects which hardware the main CoreML model runs on:
+On macOS 27.2, Kokoro defaults to CPU to avoid a crash during warm-up. On other systems, Core ML chooses the hardware. You can override this with `computeUnits`.
 
 ```swift
-// Default: Neural Engine preferred (recommended)
+// Use the platform default
 let tts = try await KokoroTTSModel.fromPretrained()
 
 // Fallback: bypass ANE (use on platforms where the ANE compiler

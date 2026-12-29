@@ -11,7 +11,7 @@ class KokoroNetwork {
     private let e2eModel: MLModel
 
     /// Load E2E CoreML model from cache directory.
-    init(directory: URL, computeUnits: MLComputeUnits = .all) throws {
+    init(directory: URL, computeUnits: MLComputeUnits) throws {
         let config = MLModelConfiguration()
         config.computeUnits = CoreMLComputeUnitsResolver.resolved(default: computeUnits)
 
