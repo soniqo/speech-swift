@@ -2,7 +2,8 @@
 torch==2.10.0
 torchaudio==2.10.0
 coremltools==9.0
-qwen-tts==0.1.1
+# QwenLM/Qwen3-TTS#402 makes Gradio optional. Return to PyPI once released.
+qwen-tts @ https://github.com/QwenLM/Qwen3-TTS/archive/7a3d944b9cf2728b574c88e4537ed29f439a0637.zip#sha256=1969589f809736010504ca9da0dbcb0e9e999cb5dee7224e6f992c929c13a460
 transformers==4.57.3
 numpy==1.26.4
 pytest==9.2.0
