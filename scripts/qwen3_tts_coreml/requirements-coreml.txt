@@ -5,4 +5,10 @@ coremltools==9.0
 qwen-tts==0.1.1
 transformers==4.57.3
 numpy==1.26.4
-pytest==8.4.2
+pytest==9.2.0
+
+# Also upgrade vulnerable transitive dependencies in existing environments.
+brotli>=1.2.1
+certifi>=2026.10.19
+filelock>=4.3.0
+msgpack>=1.2.3
