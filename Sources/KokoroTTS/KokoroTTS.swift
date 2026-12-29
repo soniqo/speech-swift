@@ -2,7 +2,7 @@ import CoreML
 import Foundation
 import AudioCommon
 
-/// Kokoro-82M text-to-speech — CoreML-based, runs on Neural Engine.
+/// Kokoro-82M text-to-speech using Core ML.
 ///
 /// Lightweight (82M params) non-autoregressive TTS model.
 /// Supports 10 languages with 54 preset voices. Designed for iOS/iPad deployment.
@@ -363,10 +363,26 @@ public final class KokoroTTSModel {
 
     // MARK: - Model Loading
 
+    // On macOS 27.2 the GPU compiler can abort the process on the first
+    // prediction. Choose the default before loading so explicit choices,
+    // including .all, still reach the shared Core ML resolver unchanged.
+    @usableFromInline
+    static var defaultComputeUnits: MLComputeUnits {
+        #if os(macOS)
+        return defaultComputeUnits(onMacOS: ProcessInfo.processInfo.operatingSystemVersion)
+        #else
+        return .all
+        #endif
+    }
+
+    static func defaultComputeUnits(onMacOS version: OperatingSystemVersion) -> MLComputeUnits {
+        version.majorVersion == 27 && version.minorVersion == 2 ? .cpuOnly : .all
+    }
+
     /// Load a pretrained Kokoro model from HuggingFace.
     ///
     /// - Parameter computeUnits: Which hardware the main CoreML model runs on.
-    ///   Defaults to `.all` (Neural Engine preferred). Pass `.cpuAndGPU` to bypass
+    ///   Defaults to `.cpuOnly` on macOS 27.2 and `.all` elsewhere. Pass `.cpuAndGPU` to bypass
     ///   the Neural Engine — useful as a fallback on platforms where the ANE
     ///   compiler produces incorrect output for this model.
     /// - Parameter warmUp: Run one short synthesis before returning, so the
@@ -377,7 +393,7 @@ public final class KokoroTTSModel {
         voice: String = defaultVoice,
         cacheDir: URL? = nil,
         offlineMode: Bool = false,
-        computeUnits: MLComputeUnits = .all,
+        computeUnits: MLComputeUnits = KokoroTTSModel.defaultComputeUnits,
         downloadOptions: DownloadOptions = .init(),
         warmUp: Bool = true,
         progressHandler: ((Double, String) -> Void)? = nil

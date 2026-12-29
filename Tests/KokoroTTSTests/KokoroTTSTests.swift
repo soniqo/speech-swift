@@ -1,7 +1,22 @@
+import CoreML
 import XCTest
 @testable import KokoroTTS
 
 final class KokoroTTSTests: XCTestCase {
+
+    func testMacOS272AvoidsGPUCompilationDuringWarmUp() {
+        for patch in [0, 1, 2] {
+            let version = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: patch)
+            XCTAssertEqual(KokoroTTSModel.defaultComputeUnits(onMacOS: version), .cpuOnly)
+        }
+    }
+
+    func testOtherMacOSVersionsKeepAllComputeUnits() {
+        for (major, minor) in [(26, 2), (27, 1), (27, 3), (28, 2)] {
+            let version = OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0)
+            XCTAssertEqual(KokoroTTSModel.defaultComputeUnits(onMacOS: version), .all)
+        }
+    }
 
     func testDefaultModelId() {
         XCTAssertEqual(KokoroTTSModel.defaultModelId, "aufklarer/Kokoro-82M-CoreML")
