@@ -1,6 +1,22 @@
+import json
+
 import numpy as np
 import pytest
-from run_coreml import Pipeline, step_inputs, sample
+from run_coreml import Pipeline, load_tokenizer, step_inputs, sample
+
+
+def test_local_qwen_tokenizer_preserves_merges_and_special_tokens(tmp_path):
+    vocab = {"h": 0, "i": 1, "hi": 2, "<|endoftext|>": 3, "<|im_start|>": 4}
+    (tmp_path / "vocab.json").write_text(json.dumps(vocab))
+    (tmp_path / "merges.txt").write_text("#version: 0.2\nh i\n")
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_tts_coreml"}')
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "tokenizer_class": "Qwen2Tokenizer",
+        "additional_special_tokens": ["<|im_start|>"],
+    }))
+    tokenizer = load_tokenizer(tmp_path)
+    assert tokenizer.encode("<|im_start|>hi", add_special_tokens=False) == [4, 2]
+
 
 @pytest.mark.parametrize("position", [0, 255, 256, 1023])
 def test_position_masks(position):

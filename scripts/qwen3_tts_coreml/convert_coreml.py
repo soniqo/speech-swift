@@ -88,34 +88,8 @@ def write_state(buffer, value):
 
 
 # ============================================================================
-# Transformers compatibility patches
+# CoreML tracing patches
 # ============================================================================
-
-def apply_patches():
-    """Fix qwen_tts on transformers 5.x."""
-    import transformers
-    if int(transformers.__version__.split(".")[0]) < 5:
-        return
-    import transformers.utils.generic
-    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
-    def _pc(*a, **kw):
-        if len(a) == 1 and callable(a[0]) and not kw: return a[0]
-        return lambda fn: fn
-    transformers.utils.generic.check_model_inputs = _pc
-    def _dri(c, device=None, **kw):
-        return 1.0 / (c.rope_theta ** (
-            torch.arange(0, c.head_dim, 2, dtype=torch.float32, device=device) / c.head_dim)), 1.0
-    ROPE_INIT_FUNCTIONS['default'] = _dri
-    from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSTalkerConfig, Qwen3TTSTalkerCodePredictorConfig
-    for cls in [Qwen3TTSTalkerConfig, Qwen3TTSTalkerCodePredictorConfig]:
-        orig = cls.__init__
-        def _mp(o):
-            def _pi(self, *a, **kw):
-                kw.pop('pad_token_id', None); o(self, *a, **kw)
-                if not hasattr(self, 'pad_token_id'): self.pad_token_id = None
-            return _pi
-        cls.__init__ = _mp(orig)
-
 
 def patch_rmsnorm():
     """Monkey-patch RMSNorm to avoid dynamic dtype casts during tracing."""
@@ -179,6 +153,36 @@ def load_model(model_id, targets=None, revision=None):
         model.load_state_dict(weights, strict=False, assign=True)
     model.eval()
     return model
+
+
+def load_speech_decoder(tokenizer_id, revision):
+    """Load just the 12 Hz code-to-audio path, without constructing the Mimi encoder."""
+    from accelerate import init_empty_weights
+    from huggingface_hub import hf_hub_download
+    from qwen_tts.core.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
+        Qwen3TTSTokenizerV2DecoderConfig,
+    )
+    from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
+        Qwen3TTSTokenizerV2Decoder,
+    )
+    from safetensors import safe_open
+
+    path = hf_hub_download(tokenizer_id, "config.json", revision=revision)
+    config = json.loads(Path(path).read_text())
+    if config.get("model_type") != "qwen3_tts_tokenizer_12hz":
+        raise ValueError("SpeechDecoder requires a Qwen3-TTS 12 Hz tokenizer")
+    # Keep seeded validation codes independent of weight initialization.
+    with torch.random.fork_rng(devices=[]), init_empty_weights():
+        decoder_config = Qwen3TTSTokenizerV2DecoderConfig(**config["decoder_config"])
+        decoder = Qwen3TTSTokenizerV2Decoder(decoder_config)
+    path = hf_hub_download(tokenizer_id, "model.safetensors", revision=revision)
+    with safe_open(path, framework="pt", device="cpu") as checkpoint:
+        weights = {
+            key.removeprefix("decoder."): checkpoint.get_tensor(key)
+            for key in checkpoint.keys() if key.startswith("decoder.")
+        }
+    decoder.load_state_dict(weights, strict=True, assign=True)
+    return decoder.float().eval()
 
 
 # ============================================================================
@@ -443,14 +447,13 @@ class TraceVQ(nn.Module):
         return self.project_out(q).transpose(1, 2)
 
 class SpeechDecoderWrapper(nn.Module):
-    def __init__(self, tok_model):
+    def __init__(self, decoder):
         super().__init__()
-        d = tok_model.decoder
-        self.pre_conv = d.pre_conv
-        self.pre_transformer = d.pre_transformer
-        self.upsample = d.upsample
-        self.audio_decoder = d.decoder
-        q = d.quantizer
+        self.pre_conv = decoder.pre_conv
+        self.pre_transformer = decoder.pre_transformer
+        self.upsample = decoder.upsample
+        self.audio_decoder = decoder.decoder
+        q = decoder.quantizer
         self.n_q_sem = q.n_q_semantic
         self.first_vq = nn.ModuleList([TraceVQ(l) for l in q.rvq_first.vq.layers])
         self.first_proj = q.rvq_first.output_proj
@@ -585,7 +588,6 @@ def main():
     torch.set_grad_enabled(False)
     os.makedirs(args.output_dir, exist_ok=True)
 
-    apply_patches()
     patch_rmsnorm()
     patch_coremltools()
 
@@ -757,10 +759,6 @@ def main():
     # ── SpeechDecoder ───────────────────────────────────────────
     if "SpeechDecoder" in targets:
         print("\n── SpeechDecoder ──")
-        # Load speech tokenizer (separate model)
-        from huggingface_hub import snapshot_download as snap_dl
-        tok_dir = snap_dl(args.tokenizer_id, revision=args.tokenizer_revision, allow_patterns=["*.json", "*.safetensors"])
-
         # Patch tokenizer's RMSNorm too
         from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2DecoderRMSNorm
         def _rms_fwd(self, h):
@@ -768,14 +766,11 @@ def main():
             return self.weight.float() * h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
         Qwen3TTSTokenizerV2DecoderRMSNorm.forward = _rms_fwd
 
-        from qwen_tts import Qwen3TTSTokenizer
-        speech_tok = Qwen3TTSTokenizer.from_pretrained(tok_dir, device_map="cpu")
-        decoder = speech_tok.model.decoder
-        decoder.eval()
+        decoder = load_speech_decoder(args.tokenizer_id, args.tokenizer_revision)
         print(f"  Decoder params: {sum(p.numel() for p in decoder.parameters()):,}")
 
         # Build trace-friendly wrapper (from FluidInference's approach)
-        sd_w = SpeechDecoderWrapper(speech_tok.model)
+        sd_w = SpeechDecoderWrapper(decoder)
         sd_w.eval()
         BATCH_T = args.speech_frames
         test_codes = torch.randint(0, 2048, (1, 16, BATCH_T))

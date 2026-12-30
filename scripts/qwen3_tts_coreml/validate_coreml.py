@@ -16,7 +16,7 @@ COMPONENTS = ("TextProjector", "CodeEmbedder", "MultiCodeEmbedder", "CodeDecoder
 def fixtures(args, config):
     import torch
     import convert_coreml as C
-    C.apply_patches(); C.patch_rmsnorm()
+    C.patch_rmsnorm()
     torch.set_num_threads(4);torch.set_grad_enabled(False);torch.manual_seed(42)
     name=args.component
     saved={}
@@ -49,14 +49,11 @@ def fixtures(args, config):
             saved[f"{i}_logits"]=out[0].numpy();saved[f"{i}_hidden_states"]=out[1].numpy()
         saved["positions"]=positions;saved["count"]=len(positions)
     else:
-        from qwen_tts import Qwen3TTSTokenizer
-        from huggingface_hub import snapshot_download
-        path=snapshot_download(config["tokenizer_id"],revision=config["tokenizer_revision"],allow_patterns=["*.json","*.safetensors"])
-        tok=Qwen3TTSTokenizer.from_pretrained(path,device_map="cpu")
+        decoder=C.load_speech_decoder(config["tokenizer_id"],config["tokenizer_revision"])
         codes=torch.randint(0,2048,(1,16,config["speech_decoder_frames"]))
-        # Compare CoreML to the original tokenizer, not only the export wrapper.
+        # Use the upstream PyTorch decoder as the reference for the traced wrapper.
         saved["0_audio_codes"]=codes.numpy().astype(np.int32)
-        saved["0_audio"]=tok.model.decoder(codes).numpy();saved["count"]=1
+        saved["0_audio"]=decoder(codes).numpy();saved["count"]=1
     np.savez(Path(args.fixtures)/f"{name}.npz",**saved)
     print(f"Saved {name} real-checkpoint fixtures",flush=True)
 
