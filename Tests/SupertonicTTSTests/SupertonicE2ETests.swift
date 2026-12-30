@@ -63,6 +63,33 @@ final class SupertonicE2ETests: XCTestCase {
         XCTAssertEqual(a.first, b.first, "A fixed seed must be deterministic")
     }
 
+    func testVariableLengthsPreserveSeededSpeech() async throws {
+        let tts = try await model()
+        func speak(_ speed: Float) throws -> [Float] {
+            try tts.synthesize(
+                text: "The quick brown fox jumps over the lazy dog.", voice: "F2", language: "en",
+                options: SupertonicOptions(totalStep: 8, speed: speed, seed: 1234))
+        }
+
+        // Exercise both variable-length graphs across a cache rotation, then
+        // revisit the first length. Each latent frame accounts for 3072 samples.
+        let first = try speak(1)
+        let chunk = SupertonicConfig.default.chunkSamples
+        var lengths: Set<Int> = []
+        for speed: Float in [1, 0.65, 0.8, 1.2, 1.5, 1.8] {
+            let audio = speed == 1 ? first : try speak(speed)
+            XCTAssertFalse(audio.isEmpty)
+            XCTAssertTrue(audio.allSatisfy(\.isFinite))
+            XCTAssertGreaterThan(audio.reduce(Float(0)) { $0 + $1 * $1 }, Float(audio.count) * 1e-6)
+            lengths.insert(max(SupertonicConfig.default.latentMin, (audio.count + chunk - 1) / chunk))
+        }
+        XCTAssertGreaterThan(lengths.count, 4)
+        let repeated = try speak(1)
+        XCTAssertEqual(first.count, repeated.count)
+        let error = zip(first, repeated).reduce(Float(0)) { $0 + abs($1.0 - $1.1) }
+        XCTAssertLessThan(error, Float(first.count) * 1e-4)
+    }
+
     // MARK: - Roundtrip (TTS → ASR → words come back)
 
     /// Synthesize English with Supertonic, transcribe with Qwen3-ASR, verify the words survive.

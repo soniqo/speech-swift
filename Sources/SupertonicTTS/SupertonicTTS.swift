@@ -136,18 +136,21 @@ public final class SupertonicTTSModel: @unchecked Sendable {
         let totalStepArr = try SupertonicBridge.fp32([Float(options.totalStep)], shape: [1])
 
         // 4) flow-matching ODE — feed xt forward.
-        for step in 0..<options.totalStep {
-            let noisy = try SupertonicBridge.fp32(xt, shape: [1, C, L])
-            let cur = try SupertonicBridge.fp32([Float(step)], shape: [1])
-            let denoised = try graphs.vectorStep(
-                noisy: noisy, textEmb: textEmb, styleTtl: styleTtl,
-                latentMask: latentMaskArr, textMask: textMask, currentStep: cur, totalStep: totalStepArr)
-            xt = SupertonicBridge.toFloat32(denoised)
+        let wav = try graphs.latent.withModels(for: L) { latentGraphs in
+            for step in 0..<options.totalStep {
+                let noisy = try SupertonicBridge.fp32(xt, shape: [1, C, L])
+                let cur = try SupertonicBridge.fp32([Float(step)], shape: [1])
+                let denoised = try latentGraphs.vectorStep(
+                    noisy: noisy, textEmb: textEmb, styleTtl: styleTtl,
+                    latentMask: latentMaskArr, textMask: textMask, currentStep: cur, totalStep: totalStepArr)
+                xt = SupertonicBridge.toFloat32(denoised)
+            }
+
+            let latent = try SupertonicBridge.fp32(xt, shape: [1, C, L])
+            return try latentGraphs.vocode(latent: latent)
         }
 
-        // 5) vocode + trim to floor(SR*dur).
-        let latent = try SupertonicBridge.fp32(xt, shape: [1, C, L])
-        let wav = try graphs.vocode(latent: latent)
+        // 5) Trim the waveform to floor(SR*dur).
         var n = Int(Double(config.sampleRate) * Double(dur))
         n = min(n, chunkSize * lFill)
         n = min(n, wav.count)

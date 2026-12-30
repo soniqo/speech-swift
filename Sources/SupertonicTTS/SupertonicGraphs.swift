@@ -76,35 +76,7 @@ enum SupertonicBridge {
         return dest
     }
 
-    static func load(_ url: URL, computeUnits: MLComputeUnits) throws -> MLModel {
-        let config = MLModelConfiguration()
-        config.computeUnits = CoreMLComputeUnitsResolver.resolved(default: computeUnits)
-        return try MLModel(contentsOf: url, configuration: config)
-    }
-}
-
-// MARK: - the four flow-matching graphs
-
-/// Owns the four CoreML graphs and runs them by feature name (CoreML binds by name, so there is no
-/// positional-order trap). The host drives the flow-matching ODE; the graphs contain no control flow.
-final class SupertonicGraphs {
-    private let duration: MLModel
-    private let encoder: MLModel
-    private let vector: MLModel
-    private let vocoder: MLModel
-
-    init(dir: URL, cacheDir: URL, computeUnits: MLComputeUnits) throws {
-        duration = try SupertonicBridge.load(
-            SupertonicBridge.compiledURL(name: "DurationPredictor", in: dir, cacheDir: cacheDir), computeUnits: computeUnits)
-        encoder = try SupertonicBridge.load(
-            SupertonicBridge.compiledURL(name: "TextEncoder", in: dir, cacheDir: cacheDir), computeUnits: computeUnits)
-        vector = try SupertonicBridge.load(
-            SupertonicBridge.compiledURL(name: "VectorEstimator", in: dir, cacheDir: cacheDir), computeUnits: computeUnits)
-        vocoder = try SupertonicBridge.load(
-            SupertonicBridge.compiledURL(name: "Vocoder", in: dir, cacheDir: cacheDir), computeUnits: computeUnits)
-    }
-
-    private func predict(_ model: MLModel, _ inputs: [String: MLMultiArray], output: String) throws -> MLMultiArray {
+    static func predict(_ model: MLModel, _ inputs: [String: MLMultiArray], output: String) throws -> MLMultiArray {
         let provider = try MLDictionaryFeatureProvider(
             dictionary: inputs.mapValues { MLFeatureValue(multiArray: $0) })
         let out = try model.prediction(from: provider)
@@ -114,33 +86,118 @@ final class SupertonicGraphs {
         return arr
     }
 
+    static func latentConfiguration(
+        computeUnits: MLComputeUnits, macOSVersion: OperatingSystemVersion?
+    ) -> MLModelConfiguration {
+        let config = MLModelConfiguration()
+        config.computeUnits = computeUnits
+        // On macOS 27.2, Metal can abort while reshaping a depthwise convolution
+        // in either variable-length graph. Specialize for the actual length.
+        if let version = macOSVersion, version.majorVersion == 27, version.minorVersion == 2,
+           computeUnits == .all || computeUnits == .cpuAndGPU {
+            config.optimizationHints.reshapeFrequency = .infrequent
+        }
+        return config
+    }
+}
+
+// MARK: - the four flow-matching graphs
+
+/// The fixed-size graphs live for the entire session. A chunk uses one pair of
+/// variable-length graphs for all its denoising steps and the final waveform.
+final class SupertonicGraphs {
+    private let duration: MLModel
+    private let encoder: MLModel
+    let latent: SupertonicLatentCache<Latent>
+
+    init(dir: URL, cacheDir: URL, computeUnits: MLComputeUnits) throws {
+        let fixed = MLModelConfiguration()
+        fixed.computeUnits = CoreMLComputeUnitsResolver.resolved(default: computeUnits)
+        func url(_ name: String) throws -> URL {
+            try SupertonicBridge.compiledURL(name: name, in: dir, cacheDir: cacheDir)
+        }
+        duration = try MLModel(contentsOf: url("DurationPredictor"), configuration: fixed)
+        encoder = try MLModel(contentsOf: url("TextEncoder"), configuration: fixed)
+
+        #if os(macOS)
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        #else
+        let version: OperatingSystemVersion? = nil
+        #endif
+        let config = SupertonicBridge.latentConfiguration(computeUnits: fixed.computeUnits, macOSVersion: version)
+        let vectorURL = try url("VectorEstimator")
+        let vocoderURL = try url("Vocoder")
+        let specialize = config.optimizationHints.reshapeFrequency == .infrequent
+        latent = try SupertonicLatentCache(specialize: specialize) {
+            try Latent(vector: MLModel(contentsOf: vectorURL, configuration: config),
+                       vocoder: MLModel(contentsOf: vocoderURL, configuration: config))
+        }
+    }
+
     /// duration_predictor → predicted seconds.
     func predictDuration(textIds: MLMultiArray, styleDp: MLMultiArray, textMask: MLMultiArray) throws -> Float {
-        let arr = try predict(duration, ["text_ids": textIds, "style_dp": styleDp, "text_mask": textMask],
-                              output: "duration")
+        let arr = try SupertonicBridge.predict(
+            duration, ["text_ids": textIds, "style_dp": styleDp, "text_mask": textMask], output: "duration")
         return SupertonicBridge.toFloat32(arr).first ?? 0
     }
 
     /// text_encoder → text_emb [1,256,T] (flat row-major).
     func encodeText(textIds: MLMultiArray, styleTtl: MLMultiArray, textMask: MLMultiArray) throws -> MLMultiArray {
-        try predict(encoder, ["text_ids": textIds, "style_ttl": styleTtl, "text_mask": textMask],
-                    output: "text_emb")
+        try SupertonicBridge.predict(
+            encoder, ["text_ids": textIds, "style_ttl": styleTtl, "text_mask": textMask], output: "text_emb")
     }
 
-    /// One vector_estimator ODE step → denoised_latent [1,144,L] (flat).
-    func vectorStep(noisy: MLMultiArray, textEmb: MLMultiArray, styleTtl: MLMultiArray,
-                    latentMask: MLMultiArray, textMask: MLMultiArray,
-                    currentStep: MLMultiArray, totalStep: MLMultiArray) throws -> MLMultiArray {
-        try predict(vector, [
-            "noisy_latent": noisy, "text_emb": textEmb, "style_ttl": styleTtl,
-            "latent_mask": latentMask, "text_mask": textMask,
-            "current_step": currentStep, "total_step": totalStep,
-        ], output: "denoised_latent")
+    struct Latent {
+        fileprivate let vector: MLModel
+        fileprivate let vocoder: MLModel
+
+        /// One vector_estimator ODE step → denoised_latent [1,144,L] (flat).
+        func vectorStep(noisy: MLMultiArray, textEmb: MLMultiArray, styleTtl: MLMultiArray,
+                        latentMask: MLMultiArray, textMask: MLMultiArray,
+                        currentStep: MLMultiArray, totalStep: MLMultiArray) throws -> MLMultiArray {
+            try SupertonicBridge.predict(vector, [
+                "noisy_latent": noisy, "text_emb": textEmb, "style_ttl": styleTtl,
+                "latent_mask": latentMask, "text_mask": textMask,
+                "current_step": currentStep, "total_step": totalStep,
+            ], output: "denoised_latent")
+        }
+
+        /// vocoder → wav [1, 3072*L].
+        func vocode(latent: MLMultiArray) throws -> [Float] {
+            SupertonicBridge.toFloat32(try SupertonicBridge.predict(vocoder, ["latent": latent], output: "wav"))
+        }
+    }
+}
+/// Core ML keeps a Metal plan for each shape on a specialized model instance.
+/// A single pair serves the entire chunk, including all denoising steps.
+final class SupertonicLatentCache<Models> {
+    private let shared: Models?
+    private let load: () throws -> Models
+    private let lock = NSLock()
+    private var specialized: Models?
+    private var lengths: Set<Int> = []
+
+    init(specialize: Bool, load: @escaping () throws -> Models) throws {
+        self.load = load
+        let models = try load()
+        shared = specialize ? nil : models
+        specialized = specialize ? models : nil
     }
 
-    /// vocoder → wav [1, 3072*L].
-    func vocode(latent: MLMultiArray) throws -> [Float] {
-        SupertonicBridge.toFloat32(try predict(vocoder, ["latent": latent], output: "wav"))
+    func withModels<Result>(for length: Int, _ run: (Models) throws -> Result) throws -> Result {
+        if let shared { return try run(shared) }
+        return try lock.withLock {
+            // Keep at most four lengths. Release the old pair before loading:
+            // overlapping instances can share the same underlying Metal plans.
+            if lengths.count >= 4 && !lengths.contains(length) {
+                specialized = nil
+                lengths.removeAll(keepingCapacity: true)
+            }
+            let models = try specialized ?? load()
+            specialized = models
+            lengths.insert(length)
+            return try run(models)
+        }
     }
 }
 #endif
