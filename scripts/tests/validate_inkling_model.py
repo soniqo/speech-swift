@@ -7,6 +7,7 @@ Requires the dependencies of generate_inkling_reference.py plus tokenizers.
 import argparse
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import tempfile
 
@@ -18,6 +19,8 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    # Match the precision of the isolated Swift reference check before MLX starts.
+    os.environ["MLX_ENABLE_TF32"] = "0"
     import mlx.core as mx
     import mlx.nn as nn
     import numpy as np
@@ -43,6 +46,9 @@ def main():
         model.load_weights([(k.removeprefix("language_model."), v) for k, v in weights.items()
                             if k.startswith("language_model.")], strict=True)
         tokenizer = Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
+        # tokenizers 1.x separates the editable tokenizer from its encoder.
+        if hasattr(tokenizer, "compile"):
+            tokenizer = tokenizer.compile()
         texts = ["Hello world!", "one\ttwo\nthree", "你好，世界！", "Grüße 👋🏽", "e\u0301",
                  "def foo(x):\n    return x + 1", "can't I'll", "  a   b \n", "a/b\\c"]
         tokenization = [{"text": text, "tokens": tokenizer.encode(text, add_special_tokens=False).ids} for text in texts]

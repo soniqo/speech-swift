@@ -62,6 +62,8 @@ Reduce text/reference length or the requested frame budget on overflow. Hitting
 `--language`, `--speaker`, `--instruct`, batch files and speaker listing are
 unsupported for this engine.
 
+By default, MOSS Nano tries the CPU first. On macOS 27.2, if Core ML cannot load the model, it retries with CPU and GPU. Set `--moss-nano-compute-units cpu` to require CPU only.
+
 Use `MossTTSNanoModel(modelDirectory:computeUnits:)` for a local bundle, or pass
 `.cpuAndGPU` to `fromPretrained(computeUnits:)` for GPU permission. CPU is the
 default because measured Python throughput on the M5 Pro was higher. Those

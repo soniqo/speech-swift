@@ -5,6 +5,19 @@ import MLXNN
 @testable import GLiNERBenchmark
 
 final class GLiNERTests: XCTestCase {
+    func testHalfPrecisionClassScoresStayNormalized() {
+        Device.withDefaultDevice(.cpu) {
+            // One sixth cannot be represented exactly in FP16.
+            let logits = MLXArray.zeros([6], dtype: .float16)
+            let probabilities = GLiNERNetwork.classProbabilities(logits).asArray(Float.self)
+            XCTAssertEqual(probabilities.count, 6)
+            XCTAssertEqual(probabilities.reduce(0, +), 1, accuracy: 1e-6)
+            for value in probabilities {
+                XCTAssertEqual(value, 1.0 / 6.0, accuracy: 1e-6)
+            }
+        }
+    }
+
     func testBenchmarkArguments() throws {
         let args = ["--model","model","--cases","cases.json","--output","out.json"]
         XCTAssertEqual(try BenchmarkOptions.parse(args).iterations,5)

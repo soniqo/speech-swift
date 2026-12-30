@@ -92,8 +92,14 @@ public struct SpeakCommand: ParsableCommand {
     @Option(name: .long, help: "[moss-nano] HuggingFace model ID or local compiled model directory")
     public var mossNanoModel: String = "aufklarer/MOSS-TTS-Nano-100M-CoreML"
 
-    @Option(name: .long, help: "[moss-nano] CoreML compute units: cpu (default) or gpu (CPU+GPU)")
-    public var mossNanoComputeUnits: String = "cpu"
+    @Option(name: .customLong("moss-nano-compute-units"),
+            help: "By default, MOSS Nano tries the CPU first. On macOS 27.2, if Core ML cannot load the model, it retries with CPU and GPU. Set --moss-nano-compute-units cpu to require CPU only.")
+    var requestedMossNanoComputeUnits: String?
+
+    public var mossNanoComputeUnits: String {
+        get { requestedMossNanoComputeUnits ?? "cpu" }
+        set { requestedMossNanoComputeUnits = newValue }
+    }
 
     @Option(name: .long, help: "[moss-nano] Maximum 80 ms audio frames; reaching the limit raises an error")
     public var mossNanoMaxFrames: Int = 300

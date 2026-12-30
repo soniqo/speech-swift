@@ -6,11 +6,11 @@ import XCTest
 @testable import MossTTSNano
 
 final class E2EMossTTSNanoTests: XCTestCase {
-    private func load() async throws -> MossTTSNanoModel {
+    private func load(computeUnits: MLComputeUnits? = nil) async throws -> MossTTSNanoModel {
         if let path = ProcessInfo.processInfo.environment["MOSS_NANO_MODEL_DIR"] {
-            return try MossTTSNanoModel(modelDirectory: URL(fileURLWithPath: path), computeUnits: .cpuOnly)
+            return try MossTTSNanoModel(modelDirectory: URL(fileURLWithPath: path), computeUnits: computeUnits)
         }
-        return try await MossTTSNanoModel.fromPretrained(computeUnits: .cpuOnly)
+        return try await MossTTSNanoModel.fromPretrained(computeUnits: computeUnits)
     }
 
     func testSynthesisCloningStreamingAndASR() async throws {
@@ -81,7 +81,7 @@ final class E2EMossTTSNanoTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["MOSS_NANO_VERIFY_CODES"] == "1" else {
             throw XCTSkip("Set MOSS_NANO_VERIFY_CODES=1 for exact Python codec-token comparison on the matched M5 Pro export host")
         }
-        let model = try await load()
+        let model = try await load(computeUnits: .cpuOnly)
         let result = try await model.synthesize(text: "Hello from Core ML.", options: .init(maxFrames: 150, seed: 0))
         let url = try XCTUnwrap(Bundle.module.url(forResource: "hello_cpu_codes", withExtension: "json"))
         let expected = try JSONDecoder().decode([[Int32]].self, from: Data(contentsOf: url))
@@ -108,7 +108,12 @@ final class E2EMossTTSNanoTests: XCTestCase {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "reference", withExtension: "wav"))
         let reference = try await model.encodeReference(url: url)
         let result = try await model.synthesize(text: "The weather is nice today.", reference: reference, options: .init(maxFrames: 150, seed: 1))
-        let expectedURL = try XCTUnwrap(Bundle.module.url(forResource: "clone_cpu_and_gpu_codes", withExtension: "json"))
+        // The same published Python pipeline on the M5 Pro emits different
+        // codec tokens on macOS 26.6.2 and 27.2.1 for the same sentence.
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let fixture = os.majorVersion == 27 && os.minorVersion == 2 && os.patchVersion == 1
+            ? "clone_cpu_and_gpu_codes_macos_27_2_1" : "clone_cpu_and_gpu_codes"
+        let expectedURL = try XCTUnwrap(Bundle.module.url(forResource: fixture, withExtension: "json"))
         let expected = try JSONDecoder().decode([[Int32]].self, from: Data(contentsOf: expectedURL))
         if ProcessInfo.processInfo.environment["MOSS_NANO_VERIFY_CODES"] == "1" { XCTAssertEqual(result.codes, expected) }
         let asr = try await CoreMLASRModel.fromPretrained()

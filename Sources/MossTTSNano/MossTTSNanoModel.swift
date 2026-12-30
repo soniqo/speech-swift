@@ -16,24 +16,33 @@ public actor MossTTSNanoModel: SpeechGenerationModel {
     private let codecDecoder: MLModel
     private var codecEncoder: MLModel?
 
-    public init(modelDirectory: URL, computeUnits: MLComputeUnits = .cpuOnly) throws {
-        directory = modelDirectory; self.computeUnits = computeUnits
+    public init(modelDirectory: URL, computeUnits: MLComputeUnits? = nil) throws {
+        directory = modelDirectory
         configuration = try JSONDecoder().decode(MossTTSNanoConfiguration.self,
             from: Data(contentsOf: modelDirectory.appendingPathComponent("config.json")))
         try configuration.validate()
         tokenizer = try MossTTSNanoTokenizer(data: Data(contentsOf: modelDirectory.appendingPathComponent("tokenizer_swift.json")))
-        func load(_ name: String) throws -> MLModel {
-            try CoreMLLoader.load(url: modelDirectory.appendingPathComponent("\(name).mlmodelc"), computeUnits: computeUnits, name: "moss-nano-\(name)")
+        // Keep the pipeline on one route, including the lazy reference encoder.
+        let bundle = try CoreMLLoader.loadStateful(
+            preferred: computeUnits ?? .cpuOnly, allowGPUFallback: computeUnits == nil
+        ) { units in
+            func load(_ name: String) throws -> MLModel {
+                try CoreMLLoader.load(url: modelDirectory.appendingPathComponent("\(name).mlmodelc"),
+                                      computeUnits: units, name: "moss-nano-\(name)")
+            }
+            return try (global: load("GlobalDecoder"), local: load("LocalDecoder"),
+                        codec: load("CodecDecoder"), units: units)
         }
-        globalDecoder = try load("GlobalDecoder")
-        localDecoder = try load("LocalDecoder")
-        codecDecoder = try load("CodecDecoder")
+        globalDecoder = bundle.global
+        localDecoder = bundle.local
+        codecDecoder = bundle.codec
+        self.computeUnits = bundle.units
     }
 
     public static func fromPretrained(
         modelId: String = defaultModelId,
         cacheDirectory: URL? = nil,
-        computeUnits: MLComputeUnits = .cpuOnly,
+        computeUnits: MLComputeUnits? = nil,
         downloadOptions: DownloadOptions = .init(),
         progressHandler: ((Double) -> Void)? = nil
     ) async throws -> MossTTSNanoModel {

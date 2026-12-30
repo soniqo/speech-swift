@@ -187,7 +187,18 @@ final class E2EClefBackboneTests: XCTestCase {
         XCTAssertFalse(layer.useNativeConvolution)
         layer.useFusedRecurrence = true
         layer.useNativeConvolution = true
-        layer.update(parameters: ModuleParameters(values: ["convWeight": .value(MLXArray.ones([2 * keyHeads * keyDim + valueHeads * valueDim, 4, 1]) / 4)]))
+        // A fresh DeltaNet uses zero placeholders until a checkpoint is loaded.
+        // Give every projection seeded weights so both paths exercise the recurrence.
+        for projection in [layer.inProjQKV, layer.inProjZ, layer.inProjB, layer.inProjA, layer.outProj] {
+            let (output, input) = projection.shape
+            let fixture = QuantizedLinear(input, output, bias: false,
+                groupSize: projection.groupSize, bits: projection.bits)
+            eval(fixture.parameters())
+            XCTAssertNoThrow(try projection.update(parameters: fixture.parameters(), verify: .all))
+        }
+        let kernel = MLXArray.ones(layer.convWeight.shape) / Float(layer.convKernel)
+        let parameters = ModuleParameters(values: ["convWeight": .value(kernel)])
+        XCTAssertNoThrow(try layer.update(parameters: parameters, verify: .noUnusedKeys))
         let x = MLXArray((0..<(length * 64)).map { Float($0 % 17) / 17 }).reshaped(1, length, 64)
         let (whole, _) = layer(x)
         let (first, state) = layer(x[0..., ..<1])

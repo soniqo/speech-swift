@@ -67,6 +67,23 @@ if [[ -z "$ONLY_FILTER" && "${E2E_SKIP_UNIT:-0}" != "1" ]]; then
   fi
 fi
 
+run_model_suite() (
+  case "$1" in
+    HibikiTranslateTests.E2EHibikiTranslateTests)
+      # Use repeatable decoding and require a keyword in every language.
+      export HIBIKI_GREEDY=1 HIBIKI_STRICT_ALL=1 HIBIKI_STRICT=1
+      ;;
+    FireRedTTS3TTSTests.E2EFireRedTTS3NumericalTests|\
+    MossVoiceGeneratorTTSTests.E2EMossVoiceGeneratorMathTests|\
+    Qwen3ChatTests.E2EInkling2GenerationTests)
+      # Match the FP32 products used for the reference tensors. MLX reads
+      # this setting once per process. Keep it local to the comparison.
+      export MLX_ENABLE_TF32=0
+      ;;
+  esac
+  swift test --skip-build --disable-sandbox --no-parallel --filter "$1"
+)
+
 echo "== E2E phase (one process per class) =="
 for MC in $E2E_CLASSES; do
   CLS="${MC#*.}"
@@ -76,7 +93,7 @@ for MC in $E2E_CLASSES; do
     continue
   fi
   LOG="$LOG_DIR/$CLS.log"
-  if swift test --skip-build --disable-sandbox --no-parallel --filter "$MC" > "$LOG" 2>&1; then
+  if run_model_suite "$MC" > "$LOG" 2>&1; then
     N=$(grep -cE "Test Case .* passed" "$LOG" || true)
     S=$(grep -cE "Test Case .* skipped" "$LOG" || true)
     if [[ "$N" == "0" && "$S" == "0" ]]; then

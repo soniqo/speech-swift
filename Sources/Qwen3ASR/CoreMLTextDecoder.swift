@@ -183,13 +183,21 @@ public class CoreMLTextDecoder {
 
     static func makeConfigurations(
         computeUnits: MLComputeUnits,
-        embeddingComputeUnits: MLComputeUnits?
+        embeddingComputeUnits: MLComputeUnits?,
+        macOSVersion: OperatingSystemVersion? = CoreMLLoader.hostVersion
     ) -> (decoder: MLModelConfiguration, embedding: MLModelConfiguration) {
-        let decoder = MLModelConfiguration()
-        decoder.computeUnits = computeUnits
-        let embedding = MLModelConfiguration()
-        embedding.computeUnits = embeddingComputeUnits ?? computeUnits
-        return (decoder, embedding)
+        func configuration(_ units: MLComputeUnits) -> MLModelConfiguration {
+            let config = MLModelConfiguration()
+            config.computeUnits = units
+            // Both the embedding and split decoder use fixed shapes. On macOS
+            // 27.2 the GPU can abort with a rank-zero tensor during prediction.
+            if let os = macOSVersion, os.majorVersion == 27, os.minorVersion == 2,
+               units == .all || units == .cpuAndGPU {
+                config.optimizationHints.reshapeFrequency = .infrequent
+            }
+            return config
+        }
+        return (configuration(computeUnits), configuration(embeddingComputeUnits ?? computeUnits))
     }
 
     /// Warm up the three models so the first real call doesn't pay

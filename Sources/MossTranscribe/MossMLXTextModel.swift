@@ -208,10 +208,18 @@ final class MossMLXTextModel: Module {
             cache.count == layers.count,
             "MOSS requires one K/V cache per decoder layer"
         )
-        let mask = createAttentionMask(
-            h: embeddings,
-            cache: cache.first
-        )
+        let length = embeddings.dim(1)
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode
+        if length > 1, let first = cache.first as? QuantizedKVCacheProtocol {
+            // MLXLMCommon 3.31.4 replaces blocked scores with a small positive
+            // value for quantized causal and Boolean masks. An additive mask
+            // excludes future tokens before softmax, including on later chunks.
+            let allowed = createCausalMask(n: length, offset: first.offset)
+            let bias = MLX.where(allowed, MLXArray(Float(0)), MLXArray(-Float.infinity))
+            mask = .array(bias.asType(embeddings.dtype))
+        } else {
+            mask = createAttentionMask(h: embeddings, cache: cache.first)
+        }
         var hidden = embeddings
         for index in layers.indices {
             hidden = layers[index](

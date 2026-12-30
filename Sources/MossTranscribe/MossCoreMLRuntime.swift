@@ -463,14 +463,17 @@ public final class MossTranscribeModel: SpeechRecognitionModel, @unchecked Senda
             name: "moss-token-embedding"
         )
         progressHandler?(0.7, "Loading MOSS stateful decoder...")
-        let decoderModel = try CoreMLLoader.load(
-            url: modelURL,
-            configuration: configuration(
-                functionName:
-                    decoderConfiguration.multifunction.decoderFunction
-            ),
-            name: "moss-stateful-decoder"
-        )
+        let decoderModel = try CoreMLLoader.loadStateful(
+            preferred: computeUnits, allowGPUFallback: computeUnits == .all
+        ) { units in
+            let config = configuration(
+                functionName: decoderConfiguration.multifunction.decoderFunction
+            )
+            config.computeUnits = units
+            return try CoreMLLoader.load(
+                url: modelURL, configuration: config, name: "moss-stateful-decoder"
+            )
+        }
         progressHandler?(1, "MOSS ready")
 
         return MossTranscribeModel(

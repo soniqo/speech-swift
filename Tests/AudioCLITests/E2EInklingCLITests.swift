@@ -23,7 +23,8 @@ final class E2EInklingCLITests: XCTestCase {
     }
 
     func testLocalExportAnswersThroughCLI() throws {
-        XCTAssertEqual(try run(prompt: "Reply with only the result of 2 + 2.").trimmingCharacters(in: .whitespacesAndNewlines), "4")
+        let output = try run(prompt: "Reply with only the result of 2 + 2.")
+        XCTAssertEqual(output.trimmingCharacters(in: .whitespacesAndNewlines), "4")
     }
 
     func testImageFileDecodesAndGeneratesThroughCLI() throws {

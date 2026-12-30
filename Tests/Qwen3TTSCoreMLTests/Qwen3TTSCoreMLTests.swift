@@ -4,6 +4,7 @@ import XCTest
 import AudioCommon
 
 #if canImport(CoreML)
+import CoreML
 /// Unit tests for Qwen3-TTS CoreML module (no model download required)
 final class Qwen3TTSCoreMLTests: XCTestCase {
 
@@ -58,13 +59,19 @@ final class Qwen3TTSCoreMLTests: XCTestCase {
 /// E2E tests requiring model download
 final class E2EQwen3TTSCoreMLTests: XCTestCase {
 
-    func testSynthesizeProducesAudio() async throws {
-        let model: Qwen3TTSCoreMLModel
+    private func loadModel() async throws -> Qwen3TTSCoreMLModel {
         do {
-            model = try await Qwen3TTSCoreMLModel.fromPretrained()
+            return try await Qwen3TTSCoreMLModel.fromPretrained()
+        } catch where (error as NSError).domain == MLModelErrorDomain {
+            // A present bundle that fails during Core ML loading is a regression.
+            throw error
         } catch {
             throw XCTSkip("Model not available: \(error)")
         }
+    }
+
+    func testSynthesizeProducesAudio() async throws {
+        let model = try await loadModel()
         defer { model.unload() }
 
         let audio = try model.synthesize(
@@ -82,12 +89,7 @@ final class E2EQwen3TTSCoreMLTests: XCTestCase {
     }
 
     func testSynthesizeMultipleLanguages() async throws {
-        let model: Qwen3TTSCoreMLModel
-        do {
-            model = try await Qwen3TTSCoreMLModel.fromPretrained()
-        } catch {
-            throw XCTSkip("Model not available: \(error)")
-        }
+        let model = try await loadModel()
         defer { model.unload() }
 
         for (lang, text) in [("english", "Hello"), ("chinese", "你好"), ("german", "Hallo")] {
@@ -98,12 +100,7 @@ final class E2EQwen3TTSCoreMLTests: XCTestCase {
     }
 
     func testProtocolConformance() async throws {
-        let model: Qwen3TTSCoreMLModel
-        do {
-            model = try await Qwen3TTSCoreMLModel.fromPretrained()
-        } catch {
-            throw XCTSkip("Model not available: \(error)")
-        }
+        let model = try await loadModel()
         defer { model.unload() }
 
         // Test via protocol
@@ -113,12 +110,7 @@ final class E2EQwen3TTSCoreMLTests: XCTestCase {
 
     /// Round-trip: synthesize → transcribe → verify keywords recognized.
     func testRoundTripSynthesizeTranscribe() async throws {
-        let ttsModel: Qwen3TTSCoreMLModel
-        do {
-            ttsModel = try await Qwen3TTSCoreMLModel.fromPretrained()
-        } catch {
-            throw XCTSkip("TTS model not available: \(error)")
-        }
+        let ttsModel = try await loadModel()
         defer { ttsModel.unload() }
 
         let asrModel: Qwen3ASRModel
