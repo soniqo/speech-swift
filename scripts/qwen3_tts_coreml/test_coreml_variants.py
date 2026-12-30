@@ -32,6 +32,20 @@ def masks(position, size):
     return pad, update
 
 
+def test_empty_weight_loading_preserves_rotary_frequencies():
+    from accelerate import init_empty_weights
+
+    # These buffers aren't in the checkpoint. Zero frequencies would make
+    # position zero look correct while later tokens use the wrong rotation.
+    with init_empty_weights():
+        talker = make_talker(128)
+    for model in (talker.model, talker.code_predictor.model):
+        cfg = model.config
+        exponent = torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim
+        expected = 1.0 / (cfg.rope_theta ** exponent)
+        torch.testing.assert_close(model.rotary_emb.inv_freq, expected, rtol=1e-6, atol=0)
+
+
 @pytest.mark.parametrize("hidden", [64, 128])
 @torch.no_grad()
 def test_talker_matches_upstream_and_returns_normalized_predictor_input(hidden):
@@ -118,6 +132,49 @@ def test_compiled_stateful_graph_cache_boundaries(tmp_path, capacity):
             "kv_cache_update_mask":update.numpy().astype(np.float16)},state=state)
         np.testing.assert_allclose(output["logits"],expected[0].numpy(),atol=0.005,rtol=0.005)
         np.testing.assert_allclose(output["hidden_states"],expected[1].numpy(),atol=0.005,rtol=0.005)
+
+
+@torch.no_grad()
+def test_speech_decoder_loads_only_complete_decoder_weights(tmp_path, monkeypatch):
+    import json
+    import huggingface_hub
+    from safetensors.torch import save_file
+    from qwen_tts.core.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
+        Qwen3TTSTokenizerV2DecoderConfig,
+    )
+    from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
+        Qwen3TTSTokenizerV2Decoder,
+    )
+
+    params = dict(hidden_size=16, latent_dim=16, codebook_dim=8, decoder_dim=16,
+                  intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                  num_key_value_heads=2, head_dim=8, num_quantizers=2,
+                  upsample_rates=[2], upsampling_ratios=[2])
+    config = {"model_type": "qwen3_tts_tokenizer_12hz", "decoder_config": params}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    reference = Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderConfig(**params)).eval()
+    weights = {f"decoder.{key}": value for key, value in reference.state_dict().items()}
+    weights["encoder.unused"] = torch.zeros(1)
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(weights, checkpoint)
+
+    def download(repo, filename, revision):
+        assert (repo, revision) == ("local-tokenizer", "fixed-revision")
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    rng = torch.get_rng_state()
+    decoder = C.load_speech_decoder("local-tokenizer", "fixed-revision")
+    assert torch.equal(torch.get_rng_state(), rng)
+    torch.testing.assert_close(decoder.state_dict(), reference.state_dict())
+    codes = torch.randint(0, 2048, (1, 2, 8))
+    torch.testing.assert_close(decoder(codes), reference(codes))
+
+    weights.pop("decoder.pre_conv.conv.weight")
+    checkpoint.unlink()  # The loaded decoder still maps the original file.
+    save_file(weights, checkpoint)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        C.load_speech_decoder("local-tokenizer", "fixed-revision")
 
 
 @pytest.mark.parametrize("length", [2, 9])

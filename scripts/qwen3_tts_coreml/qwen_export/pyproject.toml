@@ -1,0 +1,4 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "build_qwen"
+backend-path = ["."]

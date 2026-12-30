@@ -12,13 +12,19 @@ below from `scripts/qwen3_tts_coreml` in a fresh virtual environment. If
 `.venv` already exists, choose a new directory. Reusing an old environment
 can leave Gradio, Pillow, and orjson installed.
 
+The local [Qwen wheel builder](qwen_export/build_qwen.py) downloads the pinned
+archive from [Qwen3-TTS PR #360](https://github.com/QwenLM/Qwen3-TTS/pull/360)
+and verifies its SHA-256 checksum before unpacking it. This unreleased
+revision supports Transformers 5. The builder gives the wheel a local
+version and makes Gradio an optional demo dependency, as in
+[PR #402](https://github.com/QwenLM/Qwen3-TTS/pull/402). Qwen's Python
+sources and tokenizer assets are unchanged from the verified archive.
+
 Both [the installer requirements](requirements-coreml.txt) and
-[the complete lockfile](requirements-lock.txt) pin a checksum-verified
-archive from [Qwen3-TTS PR #402](https://github.com/QwenLM/Qwen3-TTS/pull/402).
-This unreleased revision makes the Gradio demo optional. For exact dependency
-versions, use `requirements-lock.txt` in the install command. Keep the pinned
-PyTorch and coremltools versions together because they affect conversion and
-state updates.
+[the complete lockfile](requirements-lock.txt) pin Transformers 5.27.1.
+For exact runtime dependency versions, use `requirements-lock.txt` in
+the install command. Keep the pinned PyTorch and coremltools versions
+together because they affect conversion and state updates.
 
 ```sh
 python3.11 -m venv .venv
@@ -64,8 +70,10 @@ has 1024 channels. MultiCodeDecoder includes the trained input projection;
 changing all 1024-valued dimensions to 2048 would produce an incorrect graph.
 CodeDecoder returns the normalized final hidden state used by the upstream
 predictor. MLState caches receive a single write per prediction. SpeechDecoder
-preserves the upstream transformer's sliding attention window; its PyTorch
-wrapper must match the original decoder before conversion proceeds.
+preserves the upstream transformer's sliding attention window. The exporter
+and validator load the 12 Hz tokenizer's `decoder_config` and only the
+`decoder.*` tensors from `model.safetensors`. The audio encoder is unused.
+The PyTorch wrapper must match the upstream decoder before conversion proceeds.
 
 `--max-seq-len` sizes the talker caches and masks together. Positions include
 the complete text/speaker prompt plus autoregressive audio steps. This is a

@@ -37,10 +37,16 @@ def sample(logits, rng, temperature=0.8, top_k=50):
     return int(rng.choice(indices, p=p))
 
 
+def load_tokenizer(directory):
+    # Both bundle sizes use Qwen2 BPE. The Core ML bundle config is not a
+    # Transformers model config and should not be used for class discovery.
+    from transformers import Qwen2Tokenizer
+    return Qwen2Tokenizer.from_pretrained(str(directory), local_files_only=True, fix_mistral_regex=False)
+
+
 class Pipeline:
     def __init__(self, directory, compute="cpu"):
         import coremltools as ct
-        from transformers import AutoTokenizer
         self.compute = compute
         self.directory = Path(directory)
         self.config = json.loads((self.directory/"config.json").read_text())
@@ -50,8 +56,7 @@ class Pipeline:
         for name in ("TextProjector","CodeEmbedder","MultiCodeEmbedder","CodeDecoder","MultiCodeDecoder","SpeechDecoder"):
             route = ct.ComputeUnit.CPU_ONLY if "Embedder" in name or name=="TextProjector" else routes[compute]
             self.models[name] = ct.models.CompiledMLModel(str(self.directory/f"{name}.mlmodelc"), compute_units=route)
-        # Preserve Qwen tokenization; the Mistral regex migration does not apply.
-        self.tokenizer = AutoTokenizer.from_pretrained(str(self.directory), local_files_only=True, fix_mistral_regex=False)
+        self.tokenizer = load_tokenizer(self.directory)
         self.pad = np.load(self.directory/"tts_pad_embed.npy").reshape(1,-1,1,1)
         self.bos = np.load(self.directory/"tts_bos_embed.npy").reshape(1,-1,1,1)
         self.eos = np.load(self.directory/"tts_eos_embed.npy").reshape(1,-1,1,1)
