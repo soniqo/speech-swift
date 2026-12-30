@@ -153,7 +153,14 @@ final class GLiNERNetwork {
         return x
     }
     func classify(_ embeddings: MLXArray) -> MLXArray {
-        softmax(linear(relu(linear(embeddings,"classifier.layers.0")),"classifier.layers.2").squeezed(axis: -1),axis: -1)
+        let hidden = relu(linear(embeddings, "classifier.layers.0"))
+        let logits = linear(hidden, "classifier.layers.2").squeezed(axis: -1)
+        return Self.classProbabilities(logits)
+    }
+
+    static func classProbabilities(_ logits: MLXArray) -> MLXArray {
+        // Half-precision softmax rounds each probability before conversion to Float.
+        softmax(logits.asType(.float32), axis: -1)
     }
     func spans(words: MLXArray, parent: MLXArray, fields: MLXArray, maxWidth: Int) -> MLXArray? {
         let count = linear(relu(linear(parent,"count_pred.layers.0")),"count_pred.layers.2").argMax().item(Int.self)

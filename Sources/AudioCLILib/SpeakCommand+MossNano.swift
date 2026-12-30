@@ -6,7 +6,9 @@ import MossTTSNano
 extension SpeakCommand {
     func runMossNano() throws {
         try runAsync {
-            let units: MLComputeUnits = mossNanoComputeUnits == "gpu" ? .cpuAndGPU : .cpuOnly
+            let units: MLComputeUnits? = requestedMossNanoComputeUnits.map {
+                $0 == "gpu" ? .cpuAndGPU : .cpuOnly
+            }
             let model: MossTTSNanoModel
             var isDirectory: ObjCBool = false
             if FileManager.default.fileExists(atPath: mossNanoModel, isDirectory: &isDirectory), isDirectory.boolValue {

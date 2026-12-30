@@ -164,11 +164,7 @@ Select a lower-memory cache independently:
   --kv-cache int8
 ```
 
-An earlier E2E check preserved the structured transcript with INT8 cache.
-Validation with MLX Swift 0.31.4 now reproduces missing speaker labels on the
-short fixture with both INT5 and INT8 weights, on both the original runtime and
-the buffer-cache-limited runtime. Use the default FP16 KV cache for structured
-speaker output; the buffer-cache ceiling does not fix quantized KV quality.
+The INT8 cache preserves speaker labels and timestamps in the short test with both INT5 and INT8 weights. Use the default FP16 cache for long recordings until more tests are available.
 INT4 cache is intentionally not exposed: it dropped timestamp structure and
 repeated a word on the earlier quality gate. Long-form INT8-cache quality has
 not yet been included in the published INT5/INT8 comparison.

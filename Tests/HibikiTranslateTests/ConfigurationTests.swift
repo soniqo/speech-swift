@@ -6,6 +6,35 @@ import PersonaPlex   // KVCacheSimple
 @testable import HibikiTranslate
 
 final class ConfigurationTests: XCTestCase {
+    func testShortInputPreservesTheFirstFrameAndSignalsEndOnce() {
+        let plan = HibikiInputPlan(frames: 3, maxDelay: 2)
+        XCTAssertEqual(plan.warmup, 2)
+        XCTAssertEqual(plan.encodedFrames, 23)
+        XCTAssertEqual(plan.maxSteps, 25)
+        let codes = (0..<(plan.encodedFrames * 2)).map(Int32.init)
+        var stream = [Int32](repeating: 2048, count: plan.maxSteps + 2)
+        plan.fill(&stream, delay: 2, channel: 1, primer: [1, 2, 7, 8], codes: codes)
+        XCTAssertEqual(Array(stream.prefix(9)), [2048, 2048, 7, 8, 23, 24, 25, 2048, 27])
+        XCTAssertEqual(stream.dropFirst(2).filter { $0 == 2048 }.count, 1)
+        XCTAssertEqual(stream.last, 45)
+    }
+
+    func testLongAndUndelayedInputsKeepTheirOriginalSchedule() {
+        XCTAssertEqual(HibikiInputPlan(frames: 32, maxDelay: 2).warmup, 2)
+        for count in [33, 1000] {
+            let plan = HibikiInputPlan(frames: count, maxDelay: 2)
+            XCTAssertEqual(plan.warmup, 0)
+            XCTAssertEqual(plan.encodedFrames, count)
+            XCTAssertEqual(plan.maxSteps, count * 5 / 2)
+            let codes = (0..<count).map(Int32.init)
+            var stream = [Int32](repeating: 2048, count: plan.maxSteps)
+            plan.fill(&stream, delay: 0, channel: 0, primer: [], codes: codes)
+            XCTAssertEqual(Array(stream.prefix(count)), codes)
+            XCTAssertTrue(stream.dropFirst(count).allSatisfy { $0 == 2048 })
+        }
+        XCTAssertEqual(HibikiInputPlan(frames: 3, maxDelay: 0).encodedFrames, 3)
+    }
+
     func testZero3BTemporalDimensions() {
         let cfg = HibikiConfig.zero3B
         XCTAssertEqual(cfg.temporal.dim, 2048)

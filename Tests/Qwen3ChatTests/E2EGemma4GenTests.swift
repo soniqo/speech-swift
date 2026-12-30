@@ -74,20 +74,22 @@ final class E2EGemma4GenTests: XCTestCase {
             maxTokens: 64,
             repetitionPenalty: 1.0
         )
-        var admissionChecks = 0
         var emittedTokens = 0
+        var cancellationObserved = false
         chat.decode(
             promptTokens: prompt,
             sampling: sampling,
             shouldContinue: {
-                admissionChecks += 1
-                return admissionChecks <= 2
+                // Prefill also polls this callback. Cancel after two actual tokens.
+                if emittedTokens < 2 { return true }
+                cancellationObserved = true
+                return false
             },
             onToken: { _ in emittedTokens += 1 },
             onText: { _ in }
         )
 
-        XCTAssertEqual(admissionChecks, 3)
+        XCTAssertTrue(cancellationObserved)
         XCTAssertEqual(emittedTokens, 2)
     }
 

@@ -32,6 +32,43 @@ import os
 /// ```
 public enum CoreMLLoader {
 
+    // On macOS 27.2 Core ML can reject a stateful graph during execution
+    // planning (-14), or reject its named decoder after the plan fails.
+    // Only the affected loaders opt in. Never retry a prediction or a
+    // caller-selected CPU/ANE route, including the CI environment override.
+    package static func loadStateful<T>(
+        preferred: MLComputeUnits,
+        allowGPUFallback: Bool,
+        macOSVersion: OperatingSystemVersion? = hostVersion,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        load: (MLComputeUnits) throws -> T
+    ) throws -> T {
+        do {
+            return try load(preferred)
+        } catch {
+            let failure = error as NSError
+            guard allowGPUFallback, preferred != .cpuAndGPU,
+                  let os = macOSVersion, os.majorVersion == 27, os.minorVersion == 2,
+                  environment[CoreMLComputeUnitsResolver.envKey]
+                    .flatMap(CoreMLComputeUnitsResolver.parse) == nil,
+                  failure.domain == MLModelErrorDomain, failure.code == MLModelError.generic.rawValue,
+                  failure.localizedDescription.hasSuffix(" -14.") ||
+                    failure.localizedDescription.hasSuffix(" -14") ||
+                    (preferred == .all && failure.localizedDescription.contains(".functionName") &&
+                     failure.localizedDescription.contains("ML Program"))
+            else { throw error }
+            return try load(.cpuAndGPU)
+        }
+    }
+
+    package static var hostVersion: OperatingSystemVersion? {
+        #if os(macOS)
+        ProcessInfo.processInfo.operatingSystemVersion
+        #else
+        nil
+        #endif
+    }
+
     /// Seconds under which an ANE-eligible load is considered suspicious
     /// (likely CPU fallback). Calibrated against observed behaviour:
     /// - Successful ANE compile: ~200–800 ms on cold cache, ~20–50 ms

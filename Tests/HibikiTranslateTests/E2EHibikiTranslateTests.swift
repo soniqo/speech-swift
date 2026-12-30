@@ -123,8 +123,8 @@ final class E2EHibikiTranslateTests: XCTestCase {
     ///
     /// - FR: strict by default — fails if 0 expected keywords match (this clip
     ///   is the regression canary; set `HIBIKI_LENIENT=1` to demote to warn).
-    /// - ES/PT/DE: warn-only initially; set `HIBIKI_STRICT_ALL=1` to require
-    ///   ≥1 keyword on those too.
+    /// - ES also requires a keyword. The isolated runner enables greedy
+    ///   decoding and requires a keyword for PT and DE as well.
     func testFrenchToEnglishTranslation() async throws {
         try await runHibikiTranslationCase(
             resource: "fleurs_fr",
@@ -186,10 +186,7 @@ final class E2EHibikiTranslateTests: XCTestCase {
     }
 
     /// Shared runner for the per-language translation tests.
-    /// FR is strict by default (the regression canary). ES/PT/DE are warn-only
-    /// initially because quality on those languages hasn't been characterized
-    /// — flip with `HIBIKI_STRICT_ALL=1`. `HIBIKI_LENIENT=1` demotes FR back
-    /// to warn-only when debugging.
+    /// FR and ES are strict by default. The isolated runner checks all four.
     private func runHibikiTranslationCase(
         resource: String,
         referenceSource: String,
@@ -270,7 +267,7 @@ final class E2EHibikiTranslateTests: XCTestCase {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         print("\(tag) Parakeet ASR of EN output: '\(transcript)'")
 
-        let hits = expectedKeywords.filter { transcript.contains($0) }
+        let hits = keywordHits(expectedKeywords, in: transcript)
         print("\(tag) expected keyword hits: \(hits.isEmpty ? "[none]" : hits.joined(separator: ", "))")
 
         if strict {
@@ -286,6 +283,27 @@ final class E2EHibikiTranslateTests: XCTestCase {
                 print("\(tag) WARNING: 0 expected keywords matched (set HIBIKI_STRICT_ALL=1 to fail)")
             }
         }
+    }
+
+    private func keywordHits(_ keywords: [String], in transcript: String) -> [String] {
+        // A substring such as "ski" in "skin" is not a translation hit.
+        let words = Set(transcript.lowercased().split { !$0.isLetter && $0 != "'" }.map(String.init))
+        return keywords.filter(words.contains)
+    }
+
+    private func speechOnset(_ samples: [Float]) throws -> Double {
+        // Measure the initial listening delay separately. Keep every pause
+        // and the full tail after onset in the duration check.
+        let window = 480 // 20 ms at 24 kHz
+        let peak = samples.map(abs).max() ?? 0
+        XCTAssertGreaterThan(peak, 0.01)
+        let threshold = max(0.001, peak * 0.01)
+        let start = stride(from: 0, to: samples.count, by: window).first { offset in
+            let frame = samples[offset..<min(offset + window, samples.count)]
+            let power = frame.reduce(Float.zero) { $0 + $1 * $1 }
+            return power > threshold * threshold * Float(frame.count)
+        }
+        return Double(try XCTUnwrap(start, "Translation has no audible speech")) / 24000
     }
 
     /// **Closed-loop diagnostic round trip**: known FR text → Qwen3TTS → FR
@@ -346,7 +364,6 @@ final class E2EHibikiTranslateTests: XCTestCase {
             print("[hibiki-loop] WARN: SPM-48k tokenizer not found at \(spmPath)")
         }
 
-        var anyKeywordHit = false
         var allResults: [(Case, String, String)] = []   // (case, ASR transcript, inner monologue)
 
         for (idx, c) in cases.enumerated() {
@@ -355,6 +372,7 @@ final class E2EHibikiTranslateTests: XCTestCase {
             print("[hibiki-loop] Reference EN: \(c.expectedEN)")
 
             // 2. Synthesize French audio.
+            MLXRandom.seed(UInt64(idx))
             let frAudio = tts.synthesize(text: c.frText, language: "french", languageExplicit: true)
             let frDur = Double(frAudio.count) / 24000.0
             print("[hibiki-loop] Qwen3TTS produced FR audio: " +
@@ -398,15 +416,22 @@ final class E2EHibikiTranslateTests: XCTestCase {
             print("[hibiki-loop] Parakeet EN transcript: '\(transcript)'")
 
             // 5. Keyword hit count.
-            let hits = c.keywords.filter { transcript.contains($0) }
+            let hits = keywordHits(c.keywords, in: transcript)
             print("[hibiki-loop] keyword hits: \(hits.isEmpty ? "[none]" : hits.joined(separator: ", "))")
-            if !hits.isEmpty { anyKeywordHit = true }
+            if ProcessInfo.processInfo.environment["HIBIKI_STRICT"] != nil {
+                XCTAssertGreaterThanOrEqual(hits.count, 2, "Incomplete translation of \(c.frText)")
+            }
 
             allResults.append((c, transcript, innerMonologue))
 
-            // Per-case structural assertion: synchronous 1:1 from Hibiki.
-            XCTAssertGreaterThan(enDur, frDur * 0.7, "1:1 sync: EN ≥ 0.7×FR")
-            XCTAssertLessThan(enDur, frDur * 1.3, "1:1 sync: EN ≤ 1.3×FR")
+            // Hibiki listens before speaking. Bound the total, the initial
+            // silence and the spoken duration independently.
+            let onset = try speechOnset(enAudio)
+            print("[hibiki-loop] onset=\(onset), spoken duration=\(enDur - onset)")
+            XCTAssertLessThanOrEqual(enDur, max(frDur * 2.5, frDur + 1.6) + 0.08)
+            XCTAssertLessThanOrEqual(onset, 2.5)
+            XCTAssertGreaterThan(enDur - onset, frDur * 0.7)
+            XCTAssertLessThan(enDur - onset, frDur * 1.3)
         }
 
         // Summary table.
@@ -416,8 +441,8 @@ final class E2EHibikiTranslateTests: XCTestCase {
             print("[hibiki-loop]    Reference EN:    \(c.expectedEN)")
             print("[hibiki-loop]    Inner-monologue: '\(monologue)'")
             print("[hibiki-loop]    ASR transcript:  '\(transcript)'")
-            let h = c.keywords.filter { transcript.contains($0) }
-            let m = c.keywords.filter { monologue.lowercased().contains($0) }
+            let h = keywordHits(c.keywords, in: transcript)
+            let m = keywordHits(c.keywords, in: monologue)
             print("[hibiki-loop]    Keyword hits — text: \(m.isEmpty ? "NONE" : m.joined(separator: ", "))")
             print("[hibiki-loop]    Keyword hits — audio: \(h.isEmpty ? "NONE" : h.joined(separator: ", "))")
         }
@@ -430,19 +455,6 @@ final class E2EHibikiTranslateTests: XCTestCase {
         print("[hibiki-loop]   - both FAIL → temporal forward broken")
         print("[hibiki-loop]   - both OK   → translation works")
 
-        // Soft success criterion: at least one case across all 3 should produce
-        // a recognizable English keyword. This is a low bar but a much stricter
-        // signal than the FLEURS-only test.
-        if !anyKeywordHit {
-            print("[hibiki-loop] WARNING: 0 keyword hits across all 3 test cases. " +
-                  "This suggests a real translation-quality issue in our port.")
-        }
-        // Don't hard-fail unless explicitly requested; this test is diagnostic
-        // and we want the full output table even when quality is poor.
-        if ProcessInfo.processInfo.environment["HIBIKI_STRICT"] != nil {
-            XCTAssertTrue(anyKeywordHit,
-                "STRICT: at least one of 3 cases should produce ≥1 expected keyword")
-        }
     }
 
     /// **Full English ↔ English loop** for human verification.

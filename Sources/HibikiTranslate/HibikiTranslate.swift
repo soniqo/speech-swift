@@ -22,6 +22,35 @@ public struct HibikiStreamingConfig: Sendable {
 
 // MARK: - Driver
 
+/// At 12.5 Hz, short utterances can end before the first translated word.
+/// Give the codec up to 32 source frames (2.56 s) the full silence context.
+/// Longer recordings keep their existing frame schedule and memory budget.
+struct HibikiInputPlan {
+    let sourceFrames: Int
+    let warmup: Int
+    let encodedFrames: Int
+    let maxSteps: Int
+
+    init(frames: Int, maxDelay: Int) {
+        sourceFrames = frames
+        warmup = frames <= 32 ? maxDelay : 0
+        let limit = max(frames * 5 / 2, frames + 20)
+        encodedFrames = warmup == 0 ? frames : limit
+        maxSteps = warmup + limit
+    }
+
+    /// The cache starts filled with the audio start/end token. Leave that
+    /// token at the first frame after speech, then feed encoded silence.
+    func fill(_ stream: inout [Int32], delay: Int, channel: Int, primer: [Int32], codes: [Int32]) {
+        for t in 0..<warmup {
+            stream[t + delay] = primer[channel * warmup + t]
+        }
+        for t in 0..<encodedFrames where t != sourceFrames {
+            stream[warmup + t + delay] = codes[channel * encodedFrames + t]
+        }
+    }
+}
+
 public extension HibikiTranslateModel {
 
     /// Translate source-language speech to English speech (offline).
@@ -51,11 +80,25 @@ public extension HibikiTranslateModel {
 
         // 1. Encode source audio with Mimi.
         let encStart = CFAbsoluteTimeGetCurrent()
-        let audioMLX = MLXArray(sourceAudio).reshaped([1, 1, sourceAudio.count])
-        let sourceCodes = mimi.encode(audioMLX)   // [1, 16, T_src]
+        guard !sourceAudio.isEmpty else { return ([], []) }
+        let hop = Int((mimi.sampleRate / mimi.frameRate).rounded())
+        var plan = HibikiInputPlan(frames: (sourceAudio.count + hop - 1) / hop, maxDelay: maxDelay)
+        var primer: [Int32] = []
+        var pcm = sourceAudio
+        if plan.warmup > 0 {
+            // Encode the primer independently to preserve Mimi's causal padding
+            // at the start of the actual recording.
+            primer = mimi.encode(MLXArray.zeros([1, 1, plan.warmup * hop])).asArray(Int32.self)
+            pcm += [Float](repeating: 0, count: plan.encodedFrames * hop - pcm.count)
+        }
+        let sourceCodes = mimi.encode(MLXArray(pcm).reshaped([1, 1, pcm.count]))
         eval(sourceCodes)
-        let tSrc = sourceCodes.shape[2]
-        guard tSrc > 0 else { return ([], []) }
+        if plan.warmup == 0 {
+            plan = HibikiInputPlan(frames: sourceCodes.shape[2], maxDelay: 0)
+        }
+        guard plan.sourceFrames > 0, sourceCodes.shape == [1, nQ, plan.encodedFrames],
+              primer.count == nQ * plan.warmup else { return ([], []) }
+        let tSrc = plan.sourceFrames + plan.warmup
         if verbose {
             print("  Mimi encode: \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - encStart))s, frames: \(tSrc)")
         }
@@ -70,13 +113,7 @@ public extension HibikiTranslateModel {
         // running effectively unconditional during warm-up and badly
         // misaligned for the rest of the sequence. (The previous bug here
         // produced English subwords unrelated to the source content.)
-        // Cap generation length at 2.5× source. Python upstream loops until
-        // text-EOS is sampled with no explicit bound (run_inference.py:138).
-        // We need a safety bound so a degenerate model doesn't generate
-        // forever. 2.5× covers Hibiki's observed empirical ratio (Python
-        // emits ~1.5× tSrc tokens for FLEURS clips); extra slack handles
-        // longer outputs without truncating mid-sentence.
-        let maxSteps = max(tSrc * 5 / 2, tSrc + 20)
+        let maxSteps = plan.maxSteps
         let totalLen = maxSteps + maxDelay + 2
         let textInit = Int32(cfg.temporal.textInitialTokenId)        // = textCard
         let audioInit = Int32(cfg.temporal.initialTokenId)           // = card
@@ -99,16 +136,11 @@ public extension HibikiTranslateModel {
         // 1+nQ..1+2nQ-1 ("user half"). For Hibiki Zero-3B that means source
         // (FR) lives in streams 17..32 — NOT 1..16. Each stream is shifted
         // by `delays[stream]`.
-        let sourceCodesHost = sourceCodes.reshaped([nQ, tSrc]).asArray(Int32.self)
+        let sourceCodesHost = sourceCodes.asArray(Int32.self)
         for cb in 0..<nQ {
-            let sourceStreamIdx = 1 + nQ + cb        // 17..32
-            let delay = delays[sourceStreamIdx]
-            for t in 0..<tSrc {
-                let writePos = t + delay
-                if writePos < totalLen {
-                    tokenCache[sourceStreamIdx][writePos] = sourceCodesHost[cb * tSrc + t]
-                }
-            }
+            let stream = 1 + nQ + cb
+            plan.fill(&tokenCache[stream], delay: delays[stream], channel: cb,
+                      primer: primer, codes: sourceCodesHost)
         }
 
         // 3. Generation loop.
@@ -126,12 +158,6 @@ public extension HibikiTranslateModel {
         // Stopping at exactly `tSrc + maxDelay` (the previous behavior)
         // truncated the translation mid-sentence: only PAD tokens fit in that
         // window, and the actual content never got a chance to be emitted.
-        //
-        // For step >= tSrc the source streams read audioInit (= card = 2048)
-        // because prefill stopped at tSrc + delay. Python feeds the same
-        // "end of input" sentinel (run_inference.py:148-154) for the first
-        // post-EOS step and then encoded silence for the rest; reading
-        // audioInit approximates both within the model's tolerance.
         let textEosId: Int32 = 2  // SPM-48k EOS, matches Python tokenizer.eos_id()
         var emittedEos = false
         var lastGenStep = 0

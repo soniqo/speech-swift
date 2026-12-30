@@ -108,7 +108,20 @@ public final class Qwen3TTSCoreMLModel {
         // simulator vs iPhone) so we never run it here.
         func loadML(_ name: String, _ cfg: MLModelConfiguration = defaultConfig) throws -> MLModel {
             let compiledURL = resolvedCacheDir.appendingPathComponent("\(name).mlmodelc", isDirectory: true)
-            let loaded = try MLModel(contentsOf: compiledURL, configuration: cfg)
+            let loaded: MLModel
+            if configuration.hiddenSize == 1024, name == "CodeDecoder" || name == "MultiCodeDecoder" {
+                let key = name == "CodeDecoder" ? "QWEN3TTS_ROUTE_CD" : "QWEN3TTS_ROUTE_MCD"
+                loaded = try CoreMLLoader.loadStateful(
+                    preferred: cfg.computeUnits,
+                    allowGPUFallback: computeUnits == nil && ProcessInfo.processInfo.environment[key] == nil
+                ) { units in
+                    let config = MLModelConfiguration()
+                    config.computeUnits = units
+                    return try MLModel(contentsOf: compiledURL, configuration: config)
+                }
+            } else {
+                loaded = try MLModel(contentsOf: compiledURL, configuration: cfg)
+            }
             func require(_ feature: String, _ shape: [Int]) throws {
                 let actual = loaded.modelDescription.inputDescriptionsByName[feature]?.multiArrayConstraint?.shape.map(\.intValue)
                 guard actual == shape else {
